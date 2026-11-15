@@ -737,3 +737,93 @@ AV_TEST(runtime, restart_advances_epoch_and_keeps_identity_but_not_leases) {
   AV_EQUAL(stale.status().code(), StatusCode::BackingUnavailable);
   (void)tenant_id;
 }
+
+AV_TEST(runtime, migration_commit_rechecks_an_exclusive_destination) {
+  AV_PHASE("SETUP");
+  avtest::Fixture fixture;
+  fixture.attach_agent();
+  const av::PhysicalDeviceRecord source_device = fixture.register_synthetic("synthetic-migratable");
+  const av::PhysicalDeviceRecord partitioned = fixture.register_synthetic("synthetic-hardware-partition");
+  const av::BackingRecord source = fixture.backings_of(source_device.id).front();
+  const av::BackingRecord destination = fixture.backings_of(partitioned.id).front();
+  AV_REQUIRE(destination.exclusive);
+  const av::TenantRecord tenant = fixture.make_tenant("alpha");
+  av::VirtualAcceleratorRecord migrating = fixture.make_virtual_with_backing(
+      "migrating", tenant.id, tenant.generation, avtest::permissive_contract(), source.id);
+  const av::VirtualAcceleratorRecord holder =
+      fixture.make_virtual("holder", tenant.id, tenant.generation, avtest::permissive_contract());
+
+  AV_PHASE("PREPARE");
+  auto planned = fixture.runtime().plan_migration(fixture.for_virtual(migrating, tenant.id, tenant.generation),
+                                                  destination.id, av::MigrationClass::RebindOnly);
+  AV_RESULT(planned);
+  auto refreshed = fixture.runtime().raw_virtual(migrating.id);
+  AV_RESULT(refreshed);
+  migrating = refreshed.take();
+  av::Authority authority = fixture.for_virtual(migrating, tenant.id, tenant.generation);
+  authority.migration = planned->plan.id;
+  authority.migration_generation = planned->plan.generation;
+  auto prepared = fixture.runtime().prepare_migration(authority);
+  AV_RESULT(prepared);
+
+  // Preparation does not hold the exclusive destination, so another virtual
+  // accelerator can become its authoritative holder before the cutover.
+  auto taken = fixture.runtime().assign_backing(fixture.for_virtual(holder, tenant.id, tenant.generation),
+                                                destination.id, "holder");
+  AV_RESULT(taken);
+
+  AV_PHASE("COMMIT");
+  auto during = fixture.runtime().raw_virtual(migrating.id);
+  AV_RESULT(during);
+  authority.virtual_generation = during->generation;
+  authority.migration_generation = prepared->plan.generation;
+  AV_CODE(fixture.runtime().commit_migration(authority), StatusCode::BackingBusy);
+
+  AV_PHASE("VERIFY");
+  auto backing = fixture.runtime().get_backing(destination.id);
+  AV_RESULT(backing);
+  AV_REQUIRE(backing->assigned_to == holder.id);
+  auto after = fixture.runtime().raw_virtual(migrating.id);
+  AV_RESULT(after);
+  AV_REQUIRE(after->backing == source.id);
+  const av::AuditReport report = fixture.runtime().audit();
+  AV_REQUIRE_MSG(report.clean(), report.canonical());
+}
+
+AV_TEST(runtime, kernel_accounting_requires_a_current_lease_of_that_virtual_accelerator) {
+  AV_PHASE("SETUP");
+  avtest::Fixture fixture;
+  fixture.attach_agent();
+  const av::PhysicalDeviceRecord device = fixture.register_synthetic("synthetic-migratable");
+  const av::BackingRecord backing = fixture.backings_of(device.id).front();
+  AV_REQUIRE(!backing.exclusive);
+  const av::TenantRecord tenant = fixture.make_tenant("alpha");
+  av::VirtualAcceleratorRecord attached = fixture.make_virtual_with_backing(
+      "attached", tenant.id, tenant.generation, avtest::permissive_contract(1u << 20), backing.id);
+  const av::VirtualAcceleratorRecord other = fixture.make_virtual_with_backing(
+      "other", tenant.id, tenant.generation, avtest::permissive_contract(1u << 20), backing.id);
+  auto lease = fixture.runtime().attach(fixture.for_virtual(attached, tenant.id, tenant.generation));
+  AV_RESULT(lease);
+  auto refreshed = fixture.runtime().raw_virtual(attached.id);
+  AV_RESULT(refreshed);
+  attached = refreshed.take();
+
+  AV_PHASE("VERIFY");
+  // A live lease of one virtual accelerator authorises nothing on another.
+  AV_CODE(fixture.runtime().account_kernel(fixture.for_lease(other, lease.value(), tenant.id, tenant.generation), 1),
+          StatusCode::NotAttached);
+  // The lease generation is part of the authority, never optional.
+  av::Authority unversioned = fixture.for_lease(attached, lease.value(), tenant.id, tenant.generation);
+  unversioned.lease_generation.reset();
+  AV_CODE(fixture.runtime().account_kernel(unversioned, 1), StatusCode::NotAttached);
+  auto untouched = fixture.runtime().raw_virtual(other.id);
+  AV_RESULT(untouched);
+  AV_EQUAL(untouched->kernel_operations, 0ull);
+
+  AV_OK(fixture.runtime().account_kernel(fixture.for_lease(attached, lease.value(), tenant.id, tenant.generation), 2));
+  auto counted = fixture.runtime().raw_virtual(attached.id);
+  AV_RESULT(counted);
+  AV_EQUAL(counted->kernel_operations, 2ull);
+  const av::AuditReport report = fixture.runtime().audit();
+  AV_REQUIRE_MSG(report.clean(), report.canonical());
+}

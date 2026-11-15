@@ -98,6 +98,9 @@ class FrameChannel {
   FrameStream stream_{};
   std::deque<FrameStream::Frame> pending_{};
   mutable std::mutex send_mutex_{};
+  // Serialises close() with interrupt(), which another thread may call to
+  // wake a receive, so neither acts on a socket the other just closed.
+  std::mutex control_mutex_{};
   std::atomic<bool> open_{false};
   std::size_t frames_sent_{0};
   std::size_t frames_received_{0};

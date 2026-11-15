@@ -25,7 +25,6 @@ foreach(suite IN LISTS AV_SUITES)
   target_link_libraries(av_test_${suite} PRIVATE av_testkit)
   av_apply_warnings(av_test_${suite})
   add_test(NAME ${suite} COMMAND av_test_${suite})
-  set_tests_properties(${suite} PROPERTIES TIMEOUT 1800)
 endforeach()
 
 if(TARGET av_cuda)

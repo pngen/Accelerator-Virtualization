@@ -53,7 +53,7 @@ else()
 endif()
 
 if(AV_ENABLE_ASAN)
-  target_compile_options(av_cuda PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>)
+  target_compile_options(av_cuda PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address> $<$<COMPILE_LANGUAGE:CXX>:/Zi>)
   target_link_options(av_cuda PRIVATE /INCREMENTAL:NO)
 endif()
 

@@ -184,11 +184,22 @@ AV_TEST(hardware, real_allocation_transfer_and_kernel_execution) {
     AV_RESULT(released);
     AV_EQUAL(released->status, StatusCode::Ok);
   }
+  // Every cudaFree above succeeded and the adapter no longer knows the
+  // handles. Device-wide free memory is reported, not judged: other processes
+  // on a shared device change it between the two readings.
+  request.op = av::ExecutionOp::Download;
+  request.handle = handle_a;
+  request.data.assign(4, 0);
+  auto forgotten = cuda().execute(request);
+  AV_RESULT(forgotten);
+  AV_EQUAL(forgotten->status, StatusCode::NotFound);
   request.op = av::ExecutionOp::DeviceInfo;
   request.handle = 0;
+  request.data.clear();
   auto after = cuda().execute(request);
   AV_RESULT(after);
-  AV_REQUIRE(after->free_memory >= info->free_memory - (4u << 20));
+  AV_NOTE("device_free_before=" + std::to_string(info->free_memory) +
+          " device_free_after=" + std::to_string(after->free_memory));
 }
 
 AV_TEST(hardware, adapter_refuses_unknown_handles_and_oversized_requests) {
@@ -229,6 +240,147 @@ AV_TEST(hardware, adapter_refuses_unknown_handles_and_oversized_requests) {
   request.bytes = 0;
   auto missing = cuda().execute(request);
   AV_REQUIRE(!missing.ok());
+}
+
+AV_TEST(hardware, transfers_and_kernels_stay_inside_their_allocation) {
+  AV_PHASE("SETUP");
+  const av::PhysicalDeviceDescriptor device = first_device();
+  constexpr std::uint64_t kBytes = 4096;
+  av::ExecutionRequest request;
+  request.stable_key = device.stable_key;
+  auto allocate = [&request]() {
+    request.op = av::ExecutionOp::Allocate;
+    request.bytes = kBytes;
+    request.handle = 0;
+    request.count = 0;
+    request.handles.clear();
+    request.data.clear();
+    auto result = cuda().execute(request);
+    if (!result.ok()) throw avtest::Failure("allocate failed: " + result.status().to_string());
+    if (result->status != StatusCode::Ok) throw avtest::Failure("allocate refused: " + result->detail);
+    return result->handle;
+  };
+  const std::uint64_t first = allocate();
+  const std::uint64_t second = allocate();
+  AV_REQUIRE(first != 0 && second != 0);
+
+  AV_PHASE("VERIFY");
+  auto transfer = [&request](av::ExecutionOp op, std::uint64_t handle, std::uint64_t offset, std::size_t size) {
+    request.op = op;
+    request.handle = handle;
+    request.bytes = offset;
+    request.count = 0;
+    request.handles.clear();
+    request.data.assign(size, 0x5A);
+    auto result = cuda().execute(request);
+    if (!result.ok()) throw avtest::Failure("transfer failed: " + result.status().to_string());
+    return result->status;
+  };
+  // A transfer must stay inside the allocation its handle names: past it lies
+  // memory that another virtual accelerator on the same device may own.
+  AV_EQUAL(transfer(av::ExecutionOp::Upload, first, 0, kBytes), StatusCode::Ok);
+  AV_EQUAL(transfer(av::ExecutionOp::Upload, first, kBytes, 16), StatusCode::InvalidArgument);
+  AV_EQUAL(transfer(av::ExecutionOp::Upload, first, 0, kBytes + 1), StatusCode::InvalidArgument);
+  AV_EQUAL(transfer(av::ExecutionOp::Download, first, kBytes - 8, 16), StatusCode::InvalidArgument);
+  AV_EQUAL(transfer(av::ExecutionOp::Download, first, ~0ull - 7, 16), StatusCode::InvalidArgument);
+  AV_EQUAL(transfer(av::ExecutionOp::Download, first, kBytes - 16, 16), StatusCode::Ok);
+
+  // The kernel writes count elements through every operand.
+  request.op = av::ExecutionOp::KernelVectorAdd;
+  request.handle = 0;
+  request.bytes = 0;
+  request.data.clear();
+  request.handles = {first, first, second};
+  request.count = static_cast<std::uint32_t>(kBytes / sizeof(float)) + 1;
+  auto oversized = cuda().execute(request);
+  AV_RESULT(oversized);
+  AV_EQUAL(oversized->status, StatusCode::InvalidArgument);
+  request.count = static_cast<std::uint32_t>(kBytes / sizeof(float));
+  auto fitted = cuda().execute(request);
+  AV_RESULT(fitted);
+  AV_EQUAL(fitted->status, StatusCode::Ok);
+
+  AV_PHASE("REVOKE");
+  for (std::uint64_t handle : {first, second}) {
+    request.op = av::ExecutionOp::Free;
+    request.handle = handle;
+    request.handles.clear();
+    request.count = 0;
+    auto released = cuda().execute(request);
+    AV_RESULT(released);
+    AV_EQUAL(released->status, StatusCode::Ok);
+  }
+}
+
+AV_TEST(hardware, free_reports_the_released_allocation_size) {
+  AV_PHASE("SETUP");
+  const av::PhysicalDeviceDescriptor device = first_device();
+  constexpr std::uint64_t kBytes = 12288;
+  av::ExecutionRequest request;
+  request.stable_key = device.stable_key;
+  request.op = av::ExecutionOp::Allocate;
+  request.bytes = kBytes;
+  auto allocated = cuda().execute(request);
+  AV_RESULT(allocated);
+  AV_EQUAL(allocated->status, StatusCode::Ok);
+
+  AV_PHASE("VERIFY");
+  // The coordinator returns exactly the released size to the virtual
+  // accelerator's memory budget, so the adapter must report it.
+  request.op = av::ExecutionOp::Free;
+  request.handle = allocated->handle;
+  request.bytes = 0;
+  auto released = cuda().execute(request);
+  AV_RESULT(released);
+  AV_EQUAL(released->status, StatusCode::Ok);
+  AV_EQUAL(released->bytes, kBytes);
+}
+
+AV_TEST(hardware, kernel_launch_is_not_failed_by_an_earlier_refused_allocation) {
+  AV_PHASE("SETUP");
+  const av::PhysicalDeviceDescriptor device = first_device();
+  constexpr std::uint32_t kElements = 256;
+  constexpr std::uint64_t kBytes = static_cast<std::uint64_t>(kElements) * sizeof(float);
+  av::ExecutionRequest request;
+  request.stable_key = device.stable_key;
+
+  AV_PHASE("REFUSE");
+  // An allocation no device can satisfy is refused. The refusal belongs to
+  // that request and must not fail the next kernel, whoever launches it.
+  request.op = av::ExecutionOp::Allocate;
+  request.bytes = 0xFFFFFFFFFFFFull;
+  auto absurd = cuda().execute(request);
+  AV_RESULT(absurd);
+  AV_EQUAL(absurd->status, StatusCode::ResourceExhausted);
+
+  AV_PHASE("EXECUTE");
+  std::vector<std::uint64_t> handles;
+  for (int index = 0; index < 3; ++index) {
+    request.op = av::ExecutionOp::Allocate;
+    request.bytes = kBytes;
+    auto allocated = cuda().execute(request);
+    AV_RESULT(allocated);
+    AV_EQUAL(allocated->status, StatusCode::Ok);
+    handles.push_back(allocated->handle);
+  }
+  request.op = av::ExecutionOp::KernelVectorAdd;
+  request.bytes = 0;
+  request.count = kElements;
+  request.handles = handles;
+  auto kernel = cuda().execute(request);
+  AV_RESULT(kernel);
+  AV_REQUIRE_MSG(kernel->status == StatusCode::Ok, kernel->detail);
+
+  AV_PHASE("REVOKE");
+  for (std::uint64_t handle : handles) {
+    request.op = av::ExecutionOp::Free;
+    request.handle = handle;
+    request.handles.clear();
+    request.count = 0;
+    auto released = cuda().execute(request);
+    AV_RESULT(released);
+    AV_EQUAL(released->status, StatusCode::Ok);
+  }
 }
 
 AV_TEST(hardware, runtime_governs_two_virtual_accelerators_on_one_device) {

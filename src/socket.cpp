@@ -209,10 +209,14 @@ Result<std::size_t> Socket::recv_some(MutableByteSpan buffer) {
 
 Status Socket::shutdown_both() {
   if (!valid()) return Status{};
-  if (::shutdown(static_cast<NativeSocket>(handle_), kShutdownBoth) != 0) {
-    return last_socket_error("shutdown");
-  }
-  return Status{};
+  Status status{};
+  if (::shutdown(static_cast<NativeSocket>(handle_), kShutdownBoth) != 0) status = last_socket_error("shutdown");
+#ifdef _WIN32
+  // On Windows shutdown() does not wake a recv() that another thread is
+  // already blocked in; cancelling the socket's pending I/O does.
+  ::CancelIoEx(reinterpret_cast<HANDLE>(handle_), nullptr);
+#endif
+  return status;
 }
 
 Status Socket::set_nodelay(bool enable) {
@@ -287,8 +291,16 @@ Result<Listener> Listener::bind(std::string_view host, std::uint16_t port, int b
       failure = last_socket_error("socket");
       continue;
     }
+#ifdef _WIN32
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes the second bind fail instead.
+    const int exclusive = 1;
+    ::setsockopt(native, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
+                 sizeof(exclusive));
+#else
     const int reuse = 1;
     ::setsockopt(native, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
     if (::bind(native, candidate->ai_addr, static_cast<socklen_t>(candidate->ai_addrlen)) != 0) {
       failure = last_socket_error("bind");
 #ifdef _WIN32
@@ -444,6 +456,7 @@ Result<FrameStream::Frame> FrameChannel::receive() {
 }
 
 Status FrameChannel::close() {
+  std::lock_guard<std::mutex> lock(control_mutex_);
   if (!open_.exchange(false)) {
     socket_.close();
     return Status{};
@@ -454,6 +467,7 @@ Status FrameChannel::close() {
 }
 
 void FrameChannel::interrupt() {
+  std::lock_guard<std::mutex> lock(control_mutex_);
   open_.store(false);
   const Status ignored = socket_.shutdown_both();
   (void)ignored;

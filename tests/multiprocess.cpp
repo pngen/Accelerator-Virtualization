@@ -103,9 +103,11 @@ struct Stack {
       (void)response;
       client.close();
     }
-    if (coordinator.running()) {
-      if (!coordinator.wait_for("AV_COORDINATOR STOPPED", 15000)) coordinator.kill();
-      coordinator.wait();
+    // A coordinator that does not stop is a defect to diagnose, never one to
+    // hide by killing it, so this waits for the exit without a deadline.
+    coordinator.wait();
+    if (coordinator.output().find("AV_COORDINATOR STOPPED") == std::string::npos) {
+      throw avtest::Failure("the coordinator exited without stopping cleanly: " + coordinator.output());
     }
     stop_agent();
   }
@@ -365,8 +367,9 @@ AV_TEST(multiprocess, coordinator_restart_advances_epoch_and_restores_identity) 
   auto stopped = stack.call(av::MessageType::Shutdown, down);
   Stack::require(stopped);
   stack.client.close();
-  AV_REQUIRE(stack.coordinator.wait_for("AV_COORDINATOR STOPPED", 15000));
   stack.coordinator.wait();
+  AV_REQUIRE_MSG(stack.coordinator.output().find("AV_COORDINATOR STOPPED") != std::string::npos,
+                 stack.coordinator.output());
 
   AV_PHASE("RESTART");
   stack.start_coordinator();
@@ -561,6 +564,177 @@ AV_TEST(multiprocess, real_accelerator_backing_executes_and_multiplexes) {
   Stack::require(execute(one, av::ExecutionOp::Free, buffer_bytes, handle_c, 0, {}, {}));
 
   AV_PHASE("VERIFY");
+  FieldWriter audit;
+  auto report = stack.call(av::MessageType::Audit, audit);
+  Stack::require(report);
+  AV_REQUIRE_MSG(report->boolean(av::kFieldClean).value_or(false), report->str(av::kFieldText).value_or(""));
+
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, shutdown_does_not_wait_for_idle_connections) {
+  AV_PHASE("SETUP");
+  Stack stack("idle");
+  stack.start_coordinator();
+  stack.connect();
+
+  AV_PHASE("IDLE");
+  // One peer completed HELLO and then went quiet; another connected and never
+  // sent a frame. Neither may hold the coordinator open after SHUTDOWN.
+  av::ClientOptions options;
+  options.host = "127.0.0.1";
+  options.port = stack.port;
+  options.name = "quiet";
+  auto quiet = av::ControlClient::connect(options);
+  AV_RESULT(quiet);
+  auto silent = av::Socket::connect("127.0.0.1", stack.port);
+  AV_RESULT(silent);
+
+  AV_PHASE("SHUTDOWN");
+  FieldWriter down;
+  Stack::require(stack.call(av::MessageType::Shutdown, down));
+  stack.client.close();
+  const int exit_code = stack.coordinator.wait();
+  AV_EQUAL(exit_code, 0);
+  AV_REQUIRE_MSG(stack.coordinator.output().find("AV_COORDINATOR STOPPED") != std::string::npos,
+                 stack.coordinator.output());
+
+  AV_PHASE("VERIFY");
+  FieldWriter probe;
+  auto after = quiet->call(av::MessageType::Audit, probe);
+  AV_REQUIRE_MSG(!after.ok(), "the quiet connection was still served after the coordinator stopped");
+}
+
+AV_TEST(multiprocess, execution_is_bound_to_the_lease_and_allocations_of_its_virtual_accelerator) {
+  AV_PHASE("SETUP");
+  Stack stack("cudaauth");
+  stack.start_coordinator({"--transparency", "FULL"});
+  stack.start_agent("cuda-agent");
+  stack.connect();
+
+  AV_PHASE("REGISTER");
+  const std::vector<av::BackingRecord> backings = list_backings(stack);
+  const av::BackingRecord shared =
+      find_backing(backings, av::Provenance::Real, av::BackingClass::CooperativeShared);
+  if (!shared.id.valid()) {
+    stack.shutdown();
+    AV_SKIP("no real accelerator is present on this host, so the CUDA path cannot be exercised");
+  }
+
+  AV_PHASE("CREATE");
+  constexpr std::uint64_t kCeiling = 1u << 20;
+  const std::uint64_t owner = create_tenant(stack, "owner");
+  const std::uint64_t neighbour = create_tenant(stack, "neighbour");
+  const av::VirtualAcceleratorId mine = create_virtual(stack, "va-owner", owner, kCeiling);
+  const av::VirtualAcceleratorId theirs = create_virtual(stack, "va-neighbour", neighbour, kCeiling);
+
+  struct Target {
+    av::VirtualAcceleratorId id;
+    std::uint64_t tenant;
+    std::uint64_t generation;
+    std::uint64_t lease;
+    std::uint64_t lease_generation;
+  };
+  auto attach = [&stack](av::VirtualAcceleratorId id, std::uint64_t tenant, std::uint64_t generation) {
+    FieldWriter fields;
+    fields.u64(av::kFieldVirtualId, id.value());
+    fields.u64(av::kFieldVirtualGeneration, generation);
+    fields.u64(av::kFieldTenantId, tenant);
+    fields.u64(av::kFieldTenantGeneration, 1);
+    auto lease = stack.call(av::MessageType::Attach, fields);
+    Stack::require(lease);
+    return Target{id, tenant, lease->u64(av::kFieldVirtualGeneration).value_or(0),
+                  lease->u64(av::kFieldLeaseId).value_or(0), lease->u64(av::kFieldLeaseGeneration).value_or(0)};
+  };
+  auto bind = [&stack, &shared, &attach](av::VirtualAcceleratorId id, std::uint64_t tenant) {
+    FieldWriter fields;
+    fields.u64(av::kFieldVirtualId, id.value());
+    fields.u64(av::kFieldVirtualGeneration, 1);
+    fields.u64(av::kFieldTenantId, tenant);
+    fields.u64(av::kFieldTenantGeneration, 1);
+    fields.u64(av::kFieldBackingId, shared.id.value());
+    auto assigned = stack.call(av::MessageType::AssignBacking, fields);
+    Stack::require(assigned);
+    return attach(id, tenant, assigned->u64(av::kFieldVirtualGeneration).value_or(0));
+  };
+  Target own = bind(mine, owner);
+  const Target other = bind(theirs, neighbour);
+
+  auto execute = [&stack](const Target& target, bool with_lease, av::ExecutionOp op, std::uint64_t bytes,
+                          std::uint64_t handle, const std::vector<std::uint8_t>& data) {
+    FieldWriter fields;
+    fields.u64(av::kFieldOp, static_cast<std::uint64_t>(op));
+    fields.u64(av::kFieldEpoch, stack.client.epoch().value());
+    fields.u64(av::kFieldVirtualId, target.id.value());
+    fields.u64(av::kFieldVirtualGeneration, target.generation);
+    fields.u64(av::kFieldTenantId, target.tenant);
+    fields.u64(av::kFieldTenantGeneration, 1);
+    if (with_lease) {
+      fields.u64(av::kFieldLeaseId, target.lease);
+      fields.u64(av::kFieldLeaseGeneration, target.lease_generation);
+    }
+    fields.u64(av::kFieldBytes, bytes);
+    fields.u64(av::kFieldHandle, handle);
+    if (!data.empty()) fields.bytes(av::kFieldData, av::byte_span(data));
+    return stack.call(av::MessageType::Execute, fields);
+  };
+
+  AV_PHASE("EXECUTE");
+  auto allocated = execute(own, true, av::ExecutionOp::Allocate, kCeiling, 0, {});
+  Stack::require(allocated);
+  const std::uint64_t handle = allocated->u64(av::kFieldHandle).value_or(0);
+  AV_REQUIRE(handle != 0);
+  const std::vector<std::uint8_t> secret(4096, 0x11);
+  Stack::require(execute(own, true, av::ExecutionOp::Upload, 0, handle, secret));
+
+  AV_PHASE("VERIFY");
+  // Execution is lease-bound: without a lease nothing reaches the device.
+  const std::vector<std::uint8_t> window(4096, 0);
+  AV_OK(Stack::expect_failure(execute(own, false, av::ExecutionOp::Download, 0, handle, window),
+                              StatusCode::NotAttached));
+  AV_OK(Stack::expect_failure(execute(own, false, av::ExecutionOp::Upload, 0, handle, window),
+                              StatusCode::NotAttached));
+  // A neighbour's own live lease does not open this virtual accelerator's
+  // allocations, which share one device memory pool with the neighbour's.
+  AV_OK(Stack::expect_failure(execute(other, true, av::ExecutionOp::Download, 0, handle, window),
+                              StatusCode::NotAuthorized));
+  AV_OK(Stack::expect_failure(execute(other, true, av::ExecutionOp::Upload, 0, handle, window),
+                              StatusCode::NotAuthorized));
+  AV_OK(Stack::expect_failure(execute(other, true, av::ExecutionOp::Free, 0, handle, {}),
+                              StatusCode::NotAuthorized));
+  // A transfer stays inside the allocation.
+  AV_OK(Stack::expect_failure(execute(own, true, av::ExecutionOp::Download, kCeiling - 8, handle,
+                                      std::vector<std::uint8_t>(16, 0)),
+                              StatusCode::InvalidArgument));
+  auto readback = execute(own, true, av::ExecutionOp::Download, 0, handle, window);
+  Stack::require(readback);
+  AV_REQUIRE(readback->bytes(av::kFieldData).has_value());
+  AV_REQUIRE(av::to_byte_values(*readback->bytes(av::kFieldData)) == secret);
+
+  AV_PHASE("DETACH");
+  FieldWriter detach;
+  detach.u64(av::kFieldVirtualId, mine.value());
+  detach.u64(av::kFieldVirtualGeneration, own.generation);
+  detach.u64(av::kFieldTenantId, owner);
+  detach.u64(av::kFieldTenantGeneration, 1);
+  detach.u64(av::kFieldLeaseId, own.lease);
+  detach.u64(av::kFieldLeaseGeneration, own.lease_generation);
+  Stack::require(stack.call(av::MessageType::Detach, detach));
+  // The released lease authorises nothing, even under the current generation.
+  own.generation = fetch(stack, mine).generation;
+  AV_OK(Stack::expect_failure(execute(own, true, av::ExecutionOp::Download, 0, handle, window),
+                              StatusCode::NotAttached));
+
+  AV_PHASE("REATTACH");
+  own = attach(mine, owner, own.generation);
+  Stack::require(execute(own, true, av::ExecutionOp::Free, 0, handle, {}));
+  // Freeing returned the allocation to the budget, so the whole ceiling can be
+  // allocated again.
+  auto again = execute(own, true, av::ExecutionOp::Allocate, kCeiling, 0, {});
+  Stack::require(again);
+  Stack::require(execute(own, true, av::ExecutionOp::Free, 0, again->u64(av::kFieldHandle).value_or(0), {}));
+
   FieldWriter audit;
   auto report = stack.call(av::MessageType::Audit, audit);
   Stack::require(report);

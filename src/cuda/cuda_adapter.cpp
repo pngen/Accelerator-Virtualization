@@ -356,7 +356,7 @@ class CudaBackendAdapter final : public BackendAdapter {
     const std::uint64_t handle = next_handle();
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      handles_[handle] = pointer;
+      handles_[handle] = Allocation{pointer, request.bytes};
     }
     result.status = StatusCode::Ok;
     result.handle = handle;
@@ -365,7 +365,7 @@ class CudaBackendAdapter final : public BackendAdapter {
   }
 
   Result<ExecutionResult> release(const ExecutionRequest& request, ExecutionResult& result) {
-    void* pointer = nullptr;
+    Allocation allocation;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = handles_.find(request.handle);
@@ -374,25 +374,33 @@ class CudaBackendAdapter final : public BackendAdapter {
         result.detail = "unknown device allocation handle";
         return result;
       }
-      pointer = it->second;
+      allocation = it->second;
       handles_.erase(it);
     }
-    const cudaError_t status = cudaFree(pointer);
+    const cudaError_t status = cudaFree(allocation.pointer);
     result.status = status == cudaSuccess ? StatusCode::Ok : StatusCode::Internal;
     result.detail = status == cudaSuccess ? std::string{} : cuda_error_text(status);
+    // The released size is what returns to the virtual accelerator's budget.
+    if (status == cudaSuccess) result.bytes = allocation.bytes;
     return result;
   }
 
   Result<ExecutionResult> upload(const ExecutionRequest& request, ExecutionResult& result) {
-    void* pointer = nullptr;
-    if (!lookup(request.handle, pointer)) {
+    Allocation allocation;
+    if (!lookup(request.handle, allocation)) {
       result.status = StatusCode::NotFound;
       result.detail = "unknown device allocation handle";
       return result;
     }
+    void* pointer = allocation.pointer;
     if (request.data.empty()) {
       result.status = StatusCode::InvalidArgument;
       result.detail = "no data was supplied for the transfer";
+      return result;
+    }
+    if (!within(allocation, request.bytes, request.data.size())) {
+      result.status = StatusCode::InvalidArgument;
+      result.detail = "the transfer does not fit inside the device allocation";
       return result;
     }
     const cudaError_t status = cudaMemcpy(static_cast<char*>(pointer) + request.bytes, request.data.data(),
@@ -403,15 +411,21 @@ class CudaBackendAdapter final : public BackendAdapter {
   }
 
   Result<ExecutionResult> download(const ExecutionRequest& request, ExecutionResult& result) {
-    void* pointer = nullptr;
-    if (!lookup(request.handle, pointer)) {
+    Allocation allocation;
+    if (!lookup(request.handle, allocation)) {
       result.status = StatusCode::NotFound;
       result.detail = "unknown device allocation handle";
       return result;
     }
+    void* pointer = allocation.pointer;
     if (request.data.empty()) {
       result.status = StatusCode::InvalidArgument;
       result.detail = "no transfer size was supplied";
+      return result;
+    }
+    if (!within(allocation, request.bytes, request.data.size())) {
+      result.status = StatusCode::InvalidArgument;
+      result.detail = "the transfer does not fit inside the device allocation";
       return result;
     }
     std::vector<std::uint8_t> host(request.data.size());
@@ -433,9 +447,9 @@ class CudaBackendAdapter final : public BackendAdapter {
       result.detail = "the vector add kernel requires exactly three device handles";
       return result;
     }
-    void* a = nullptr;
-    void* b = nullptr;
-    void* out = nullptr;
+    Allocation a;
+    Allocation b;
+    Allocation out;
     if (!lookup(request.handles[0], a) || !lookup(request.handles[1], b) || !lookup(request.handles[2], out)) {
       result.status = StatusCode::NotFound;
       result.detail = "one of the kernel operands is not a known device allocation";
@@ -446,8 +460,15 @@ class CudaBackendAdapter final : public BackendAdapter {
       result.detail = "kernel element count is outside the supported range";
       return result;
     }
-    const int launched = av_cuda_vector_add(static_cast<const float*>(a), static_cast<const float*>(b),
-                                            static_cast<float*>(out), static_cast<int>(request.count));
+    // The kernel reads and writes count elements through every operand.
+    const std::uint64_t span = static_cast<std::uint64_t>(request.count) * sizeof(float);
+    if (!within(a, 0, span) || !within(b, 0, span) || !within(out, 0, span)) {
+      result.status = StatusCode::InvalidArgument;
+      result.detail = "the kernel element count exceeds an operand's device allocation";
+      return result;
+    }
+    const int launched = av_cuda_vector_add(static_cast<const float*>(a.pointer), static_cast<const float*>(b.pointer),
+                                            static_cast<float*>(out.pointer), static_cast<int>(request.count));
     if (launched != 0) {
       result.status = StatusCode::Internal;
       result.detail = "kernel launch or synchronisation failed with CUDA status " + std::to_string(launched);
@@ -458,19 +479,29 @@ class CudaBackendAdapter final : public BackendAdapter {
     return result;
   }
 
-  bool lookup(std::uint64_t handle, void*& pointer) {
+  struct Allocation {
+    void* pointer{nullptr};
+    std::uint64_t bytes{0};
+  };
+
+  bool lookup(std::uint64_t handle, Allocation& allocation) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = handles_.find(handle);
     if (it == handles_.end()) return false;
-    pointer = it->second;
+    allocation = it->second;
     return true;
+  }
+
+  // Whether [offset, offset + size) lies inside the allocation.
+  static bool within(const Allocation& allocation, std::uint64_t offset, std::uint64_t size) {
+    return offset <= allocation.bytes && size <= allocation.bytes - offset;
   }
 
   std::uint64_t next_handle() { return next_handle_.fetch_add(1) + 1; }
 
   std::mutex mutex_{};
   std::vector<CudaDevice> devices_{};
-  std::map<std::uint64_t, void*> handles_{};
+  std::map<std::uint64_t, Allocation> handles_{};
   std::atomic<std::uint64_t> next_handle_{0};
 };
 

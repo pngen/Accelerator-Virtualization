@@ -20,6 +20,10 @@ extern "C" int av_cuda_vector_add(const float* a, const float* b, float* out, in
   if (a == nullptr || b == nullptr || out == nullptr) return 2;
   const int threads = 256;
   const int blocks = (count + threads - 1) / threads;
+  // The runtime's last error is per thread and outlives the call that set it.
+  // Clear an earlier, unrelated failure (a refused allocation, say) so the
+  // check below reports this launch only.
+  (void)cudaGetLastError();
   vector_add_kernel<<<blocks, threads>>>(a, b, out, count);
   const cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return static_cast<int>(status);

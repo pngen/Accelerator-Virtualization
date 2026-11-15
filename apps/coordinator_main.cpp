@@ -13,8 +13,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifdef _WIN32
@@ -231,6 +233,16 @@ struct Server {
   std::unique_ptr<av::VirtualizationRuntime> runtime;
   std::mutex agents_mutex;
   std::map<av::AgentId, std::shared_ptr<AgentLink>> agents;
+  // Every connection's channel until an agent link takes it over, so a stop
+  // wakes a connection thread blocked in a receive whatever its peer's role,
+  // including a peer that never sent HELLO.
+  std::mutex channels_mutex;
+  std::set<av::FrameChannel*> channels;
+  // Device allocation handles come from one pool per device, so the
+  // coordinator records which virtual accelerator allocated each handle,
+  // keyed by agent boot, physical device and handle.
+  std::mutex handles_mutex;
+  std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, av::VirtualAcceleratorId> handle_owners;
   std::atomic<bool> stopping{false};
   std::atomic<bool> shutdown_requested{false};
   std::atomic<std::uint32_t> connections{0};
@@ -242,6 +254,10 @@ struct Server {
 void Server::begin_stop() {
   if (stopping.exchange(true)) return;
   if (listener != nullptr) listener->close();
+  {
+    std::lock_guard<std::mutex> lock(channels_mutex);
+    for (av::FrameChannel* channel : channels) channel->interrupt();
+  }
   std::vector<std::shared_ptr<AgentLink>> links;
   {
     std::lock_guard<std::mutex> lock(agents_mutex);
@@ -249,6 +265,32 @@ void Server::begin_stop() {
   }
   for (const auto& link : links) link->channel().interrupt();
 }
+
+// Keeps a connection's channel reachable by begin_stop while its thread may
+// block on it. Declared after the channel, so it unregisters first.
+class ChannelRegistration {
+ public:
+  ChannelRegistration(Server& server, av::FrameChannel& channel) : server_(server), channel_(&channel) {
+    std::lock_guard<std::mutex> lock(server_.channels_mutex);
+    server_.channels.insert(channel_);
+    // A stop that ran before this registration found nothing to wake.
+    if (server_.stopping.load()) channel_->interrupt();
+  }
+  ~ChannelRegistration() { release(); }
+  ChannelRegistration(const ChannelRegistration&) = delete;
+  ChannelRegistration& operator=(const ChannelRegistration&) = delete;
+
+  void release() {
+    if (channel_ == nullptr) return;
+    std::lock_guard<std::mutex> lock(server_.channels_mutex);
+    server_.channels.erase(channel_);
+    channel_ = nullptr;
+  }
+
+ private:
+  Server& server_;
+  av::FrameChannel* channel_;
+};
 
 // ---- helpers -------------------------------------------------------------
 
@@ -386,6 +428,11 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
     auto reservation = runtime.reserve_allocation(authority, bytes);
     if (!reservation.ok()) return Response::failure(reservation.status());
     reserved = true;
+  } else {
+    // Every execution is authorised work: the lease must be live and current
+    // for this virtual accelerator before the agent touches the device.
+    const Status authorised = runtime.authorize_execution(authority);
+    if (!authorised.ok()) return Response::failure(authorised);
   }
 
   const std::shared_ptr<AgentLink> link = find_agent_for(server, record->physical);
@@ -396,6 +443,27 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
     }
     return Response::failure(StatusCode::BackingUnavailable,
                              "no live agent owns physical device " + record->physical.str());
+  }
+
+  // An operation may name only device allocations that this virtual
+  // accelerator made: the device's handles share one pool across tenants.
+  std::vector<std::uint64_t> named;
+  if (op == av::ExecutionOp::Free || op == av::ExecutionOp::Upload || op == av::ExecutionOp::Download) {
+    named.push_back(handle);
+  } else if (op == av::ExecutionOp::KernelVectorAdd) {
+    named = handles;
+  }
+  if (!named.empty()) {
+    std::lock_guard<std::mutex> lock(server.handles_mutex);
+    for (std::uint64_t value : named) {
+      const auto owner =
+          server.handle_owners.find(std::make_tuple(link->boot().value(), record->physical.value(), value));
+      if (owner == server.handle_owners.end() || owner->second != target) {
+        return Response::failure(StatusCode::NotAuthorized, "device allocation handle " + std::to_string(value) +
+                                                                " does not belong to virtual accelerator " +
+                                                                target.str());
+      }
+    }
   }
 
   FieldWriter fields;
@@ -425,11 +493,21 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
     return Response::failure(agent_fields.status());
   }
 
+  if (op == av::ExecutionOp::Allocate) {
+    if (auto value = agent_fields->u64(av::kFieldHandle); value.has_value() && *value != 0) {
+      std::lock_guard<std::mutex> lock(server.handles_mutex);
+      server.handle_owners[std::make_tuple(link->boot().value(), record->physical.value(), *value)] = target;
+    }
+  }
   if (op == av::ExecutionOp::KernelVectorAdd) {
     const Status accounted = runtime.account_kernel(authority, static_cast<std::uint32_t>(count));
     if (!accounted.ok()) return Response::failure(accounted);
   }
   if (op == av::ExecutionOp::Free) {
+    {
+      std::lock_guard<std::mutex> lock(server.handles_mutex);
+      server.handle_owners.erase(std::make_tuple(link->boot().value(), record->physical.value(), handle));
+    }
     const std::uint64_t released = agent_fields->u64(av::kFieldBytes).value_or(0);
     if (released > 0) {
       const Status ignored = runtime.release_allocation(authority, released);
@@ -873,6 +951,17 @@ void serve_agent(Server& server, std::shared_ptr<AgentLink> link) {
     std::lock_guard<std::mutex> lock(server.agents_mutex);
     server.agents.erase(link->id());
   }
+  {
+    // The agent's device allocations ended with its connection.
+    std::lock_guard<std::mutex> lock(server.handles_mutex);
+    for (auto it = server.handle_owners.begin(); it != server.handle_owners.end();) {
+      if (std::get<0>(it->first) == link->boot().value()) {
+        it = server.handle_owners.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   const Status status = runtime.agent_disconnected(link->id(), link->boot());
   (void)status;
   std::printf("AV_COORDINATOR AGENT_GONE agent=%s boot=%s\n", link->id().str().c_str(), link->boot().str().c_str());
@@ -881,6 +970,7 @@ void serve_agent(Server& server, std::shared_ptr<AgentLink> link) {
 
 void serve_connection(Server& server, av::Socket socket) {
   av::FrameChannel channel(std::move(socket));
+  ChannelRegistration registration(server, channel);
   auto hello = channel.receive();
   if (!hello.ok()) {
     channel.close();
@@ -935,10 +1025,15 @@ void serve_connection(Server& server, av::Socket socket) {
       channel.close();
       return;
     }
+    // The link takes the channel over; from here begin_stop reaches it
+    // through the agent table.
+    registration.release();
     auto link = std::make_shared<AgentLink>(session->id, session->boot, name, std::move(channel));
     {
       std::lock_guard<std::mutex> lock(server.agents_mutex);
       server.agents[link->id()] = link;
+      // A stop that ran before this insertion found no link to wake.
+      if (server.stopping.load()) link->channel().interrupt();
     }
     FieldWriter ack;
     ack.u64(av::kFieldProtocolVersion, av::protocol_version());

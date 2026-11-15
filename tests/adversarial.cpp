@@ -13,6 +13,7 @@
 
 #include "av/hash.hpp"
 #include "av/protocol.hpp"
+#include "av/socket.hpp"
 #include "support.hpp"
 
 namespace {
@@ -438,4 +439,18 @@ AV_TEST(adversarial, oversubscription_is_denied_by_default) {
   AV_CODE(fixture.runtime().assign_backing(authority, backing.id, "overcommit"),
           StatusCode::OversubscriptionDenied);
   (void)first;
+}
+
+AV_TEST(adversarial, a_second_listener_cannot_take_a_listening_port) {
+  AV_PHASE("BIND");
+  auto first = av::Listener::bind("127.0.0.1", 0, 4);
+  AV_RESULT(first);
+  const std::uint16_t port = first->port();
+  AV_REQUIRE(port != 0);
+
+  AV_PHASE("VERIFY");
+  // Two coordinators must never share one listening port.
+  auto second = av::Listener::bind("127.0.0.1", port, 4);
+  AV_REQUIRE_MSG(!second.ok(), "a second listener was bound to port " + std::to_string(port) +
+                                   " while the first was still listening");
 }

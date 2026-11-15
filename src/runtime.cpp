@@ -3767,6 +3767,42 @@ Result<LeaseRecord> VirtualizationRuntime::renew_lease(const Authority& auth) {
 
 namespace {
 
+// The lease checks every execution path shares: the lease is known, presented
+// at its current generation, belongs to this virtual accelerator and tenant,
+// is live, and is bound to the current virtual and backing generations, the
+// current policy generation and the current epoch.
+template <class ImplT>
+Status check_execution_lease(ImplT& impl, const Authority& auth, const TenantRecord& tenant,
+                             const VirtualAcceleratorRecord& record, const char* what, LeaseRecord*& lease) {
+  if (!auth.lease.has_value() || !auth.lease_generation.has_value()) {
+    return Status(StatusCode::NotAttached, std::string(what) + " requires a live attachment lease");
+  }
+  const auto it = impl.state.leases.find(*auth.lease);
+  if (it == impl.state.leases.end()) return Status(StatusCode::NotFound, "lease is not known");
+  if (it->second.generation != *auth.lease_generation) {
+    return Status(StatusCode::StaleLease, "presented lease generation " + auth.lease_generation->str() +
+                                              " is not the current generation " + it->second.generation.str());
+  }
+  if (it->second.virtual_id != record.id || it->second.tenant != tenant.id ||
+      !lease_state_is_live(it->second.state)) {
+    return Status(StatusCode::NotAttached, "the presented lease does not authorise this virtual accelerator");
+  }
+  if (it->second.virtual_generation != record.generation) {
+    return Status(StatusCode::StaleLease, "the lease was bound to a superseded virtual generation");
+  }
+  if (it->second.backing_generation != record.backing_generation) {
+    return Status(StatusCode::StaleLease, "the lease was bound to a superseded backing generation");
+  }
+  if (it->second.policy_generation != impl.state.policy_generation) {
+    return Status(StatusCode::StalePolicy, "the lease was granted under a superseded policy generation");
+  }
+  if (it->second.epoch != impl.state.epoch) {
+    return Status(StatusCode::StaleEpoch, "the lease was granted under a superseded coordinator epoch");
+  }
+  lease = &it->second;
+  return Status{};
+}
+
 // Shared validation for the two lease-releasing operations.
 template <class ImplT>
 Status resolve_lease_for(ImplT& impl, const Authority& auth, const std::string& operation,
@@ -4232,6 +4268,16 @@ Result<MigrationRecord> VirtualizationRuntime::commit_migration(const Authority&
   if (status.ok() && impl.state.assignments.find(migration->destination_assignment) == impl.state.assignments.end()) {
     status = Status(StatusCode::StaleAssignment, "the prepared destination assignment has disappeared");
   }
+  if (status.ok()) {
+    // Preparation does not hold the destination, so it is validated again at
+    // the cutover: an exclusive destination may have gained an authoritative
+    // holder, or the destination may have become unusable, since the plan.
+    const auto destination = impl.state.backings.find(migration->plan.destination_backing);
+    const auto physical = impl.state.physical.find(destination->second.physical);
+    status = validate_backing_for(destination->second,
+                                  physical != impl.state.physical.end() ? &physical->second : nullptr, *record,
+                                  impl.state.policy, impl.state);
+  }
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
     return persisted.ok() ? status : persisted;
@@ -4539,31 +4585,7 @@ Result<std::uint64_t> VirtualizationRuntime::reserve_allocation(const Authority&
 
   LeaseRecord* lease = nullptr;
   if (status.ok()) {
-    if (!auth.lease.has_value() || !auth.lease_generation.has_value()) {
-      status = Status(StatusCode::NotAttached, "allocation requires a live attachment lease");
-    } else {
-      const auto it = impl.state.leases.find(*auth.lease);
-      if (it == impl.state.leases.end()) {
-        status = Status(StatusCode::NotFound, "lease is not known");
-      } else if (it->second.generation != *auth.lease_generation) {
-        status = Status(StatusCode::StaleLease, "presented lease generation " + auth.lease_generation->str() +
-                                                    " is not the current generation " +
-                                                    it->second.generation.str());
-      } else if (it->second.virtual_id != record.value()->id || it->second.tenant != tenant.value()->id ||
-                 !lease_state_is_live(it->second.state)) {
-        status = Status(StatusCode::NotAttached, "the presented lease does not authorise this virtual accelerator");
-      } else if (it->second.virtual_generation != record.value()->generation) {
-        status = Status(StatusCode::StaleLease, "the lease was bound to a superseded virtual generation");
-      } else if (it->second.backing_generation != record.value()->backing_generation) {
-        status = Status(StatusCode::StaleLease, "the lease was bound to a superseded backing generation");
-      } else if (it->second.policy_generation != impl.state.policy_generation) {
-        status = Status(StatusCode::StalePolicy, "the lease was granted under a superseded policy generation");
-      } else if (it->second.epoch != impl.state.epoch) {
-        status = Status(StatusCode::StaleEpoch, "the lease was granted under a superseded coordinator epoch");
-      } else {
-        lease = &it->second;
-      }
-    }
+    status = check_execution_lease(impl, auth, *tenant.value(), *record.value(), "allocation", lease);
   }
   if (status.ok()) {
     VirtualAcceleratorRecord& value = *record.value();
@@ -4671,19 +4693,11 @@ Status VirtualizationRuntime::account_kernel(const Authority& auth, std::uint32_
   auto record = impl.resolve_virtual(auth);
   if (status.ok() && !record.ok()) status = record.status();
   if (status.ok()) status = impl.require_owner(*record.value(), *tenant.value());
-  if (status.ok() && !auth.lease.has_value()) {
-    status = Status(StatusCode::NotAttached, "execution accounting requires a live attachment lease");
-  }
+  LeaseRecord* lease = nullptr;
   if (status.ok()) {
-    const auto lease = impl.state.leases.find(*auth.lease);
-    if (lease == impl.state.leases.end() || !lease_state_is_live(lease->second.state)) {
-      status = Status(StatusCode::NotAttached, "the presented lease is not live");
-    } else if (auth.lease_generation.has_value() && lease->second.generation != *auth.lease_generation) {
-      status = Status(StatusCode::StaleLease, "the presented lease generation is not current");
-    } else {
-      ctx.adopt(lease->second);
-    }
+    status = check_execution_lease(impl, auth, *tenant.value(), *record.value(), "execution accounting", lease);
   }
+  if (status.ok()) ctx.adopt(*lease);
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
     return persisted.ok() ? status : persisted;
@@ -4694,6 +4708,40 @@ Status VirtualizationRuntime::account_kernel(const Authority& auth, std::uint32_
   impl.state.accounting.kernel_operations += count;
   impl.touch_header();
   return impl.finalize(ctx, Status{}, AuditKind::Mutation);
+}
+
+Status VirtualizationRuntime::authorize_execution(const Authority& auth) {
+  auto& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  OpContext ctx;
+  ctx.operation = "authorize_execution";
+  if (auth.epoch.has_value()) ctx.epoch = *auth.epoch;
+  ctx.request = auth.request.value_or(RequestId{});
+  ctx.session = auth.session.value_or(0);
+  impl.begin_op();
+
+  Status status = impl.guard_store();
+  if (status.ok()) status = impl.check_epoch(auth);
+  if (status.ok()) status = impl.check_policy(auth);
+  auto tenant = impl.resolve_tenant(auth);
+  if (status.ok() && !tenant.ok()) status = tenant.status();
+  auto record = impl.resolve_virtual(auth);
+  if (status.ok() && !record.ok()) status = record.status();
+  if (status.ok()) status = impl.require_owner(*record.value(), *tenant.value());
+  LeaseRecord* lease = nullptr;
+  if (status.ok()) status = check_execution_lease(impl, auth, *tenant.value(), *record.value(), "execution", lease);
+  if (status.ok() && !lifecycle_allows_leases(record.value()->state)) {
+    status = Status(StatusCode::InvalidTransition, "virtual accelerator " + record.value()->id.str() + " is " +
+                                                       std::string(lifecycle_name(record.value()->state)) +
+                                                       " and cannot execute");
+  }
+  if (!status.ok()) {
+    if (lease != nullptr) ctx.adopt(*lease);
+    const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
+    return persisted.ok() ? status : persisted;
+  }
+  // A granted execution changes no durable state, so nothing is persisted.
+  return Status{};
 }
 
 // ---------------------------------------------------------------------------

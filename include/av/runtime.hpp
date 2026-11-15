@@ -279,6 +279,11 @@ class VirtualizationRuntime {
   // settled instead of leaking.
   Status release_allocation(const Authority& auth, std::uint64_t bytes);
   Status account_kernel(const Authority& auth, std::uint32_t count);
+  // Validates, without changing durable state, that the authority holds a
+  // live and current lease of the virtual accelerator in a lifecycle state
+  // that keeps attachments. Every execution other than an allocation (which
+  // reserve_allocation authorises) must pass this before it reaches a device.
+  Status authorize_execution(const Authority& auth);
 
   // ---- queries and explainability --------------------------------------
   Result<VirtualView> query_virtual(const Authority& auth, VirtualAcceleratorId id) const;

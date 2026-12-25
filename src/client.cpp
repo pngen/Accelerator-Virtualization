@@ -91,6 +91,13 @@ Status ControlClient::handshake() {
 
   auto frame = channel_.receive();
   if (!frame.ok()) return frame.status();
+  // A refused connection is answered with an ERROR that belongs to no request;
+  // its reason is what the caller needs to know.
+  if (static_cast<MessageType>(frame->header.type) == MessageType::Error && (frame->header.flags & kFlagError) != 0) {
+    auto refusal = decode_error_payload(ByteSpan{frame->payload.data(), frame->payload.size()});
+    if (!refusal.ok()) return refusal.status();
+    if (refusal->first != StatusCode::Ok) return Status(refusal->first, refusal->second);
+  }
   if (frame->header.request != request.value()) {
     return Status(StatusCode::ProtocolViolation, "handshake response carried an unrelated request identity");
   }
@@ -162,6 +169,7 @@ Result<FieldReader> ControlClient::call(MessageType type, const FieldWriter& fie
     if ((frame->header.flags & kFlagResponse) == 0) {
       // A request arrived while one of our own requests was outstanding.
       if (!inbound_) {
+        close();
         return Status(StatusCode::ProtocolViolation,
                       "received request " +
                           std::string(message_name(static_cast<MessageType>(frame->header.type))) +
@@ -170,13 +178,17 @@ Result<FieldReader> ControlClient::call(MessageType type, const FieldWriter& fie
       inbound_(*frame);
       continue;
     }
+    // After an answer that belongs to something else the stream is out of step:
+    // every later answer would be taken for the wrong request.
     if (frame->header.request != request.value()) {
+      close();
       return Status(StatusCode::ProtocolViolation,
                     "response carried request identity " + std::to_string(frame->header.request) + " while " +
                         std::to_string(request.value()) + " was outstanding");
     }
     const MessageType declared = static_cast<MessageType>(frame->header.type);
     if (declared != response_for(type)) {
+      close();
       return Status(StatusCode::ProtocolViolation,
                     "response message " + std::string(message_name(declared)) + " does not answer request " +
                         std::string(message_name(type)));

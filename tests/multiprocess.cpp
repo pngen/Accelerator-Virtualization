@@ -25,6 +25,13 @@ using av::FieldWriter;
 using av::StatusCode;
 using av::Status;
 
+// What the agent of this build can be started with.
+#ifdef AV_WITH_CUDA
+constexpr const char* kAgentBackends = "synthetic,cuda";
+#else
+constexpr const char* kAgentBackends = "synthetic";
+#endif
+
 struct Stack {
   avtest::ScratchDirectory scratch;
   avtest::ChildProcess coordinator;
@@ -53,7 +60,7 @@ struct Stack {
   void start_agent(const std::string& name = "agent") {
     auto spawned = avtest::ChildProcess::spawn(
         avtest::sibling_executable("av_agent"),
-        {"--coordinator", "127.0.0.1:" + std::to_string(port), "--name", name, "--backends", "synthetic,cuda"});
+        {"--coordinator", "127.0.0.1:" + std::to_string(port), "--name", name, "--backends", kAgentBackends});
     if (!spawned.ok()) throw avtest::Failure("spawning the agent failed: " + spawned.status().to_string());
     agent = spawned.take();
     if (!agent.wait_for("AV_AGENT READY", 60000)) {
@@ -408,6 +415,8 @@ AV_TEST(multiprocess, coordinator_restart_advances_epoch_and_restores_identity) 
   stack.shutdown();
 }
 
+// The cases that need a GPU exist where the CUDA adapter is built.
+#ifdef AV_WITH_CUDA
 AV_TEST(multiprocess, real_accelerator_backing_executes_and_multiplexes) {
   AV_PHASE("SETUP");
   Stack stack("cuda");
@@ -573,6 +582,8 @@ AV_TEST(multiprocess, real_accelerator_backing_executes_and_multiplexes) {
   stack.shutdown();
 }
 
+#endif  // AV_WITH_CUDA
+
 AV_TEST(multiprocess, shutdown_does_not_wait_for_idle_connections) {
   AV_PHASE("SETUP");
   Stack stack("idle");
@@ -606,6 +617,7 @@ AV_TEST(multiprocess, shutdown_does_not_wait_for_idle_connections) {
   AV_REQUIRE_MSG(!after.ok(), "the quiet connection was still served after the coordinator stopped");
 }
 
+#ifdef AV_WITH_CUDA
 AV_TEST(multiprocess, execution_is_bound_to_the_lease_and_allocations_of_its_virtual_accelerator) {
   AV_PHASE("SETUP");
   Stack stack("cudaauth");
@@ -743,3 +755,308 @@ AV_TEST(multiprocess, execution_is_bound_to_the_lease_and_allocations_of_its_vir
   AV_PHASE("SHUTDOWN");
   stack.shutdown();
 }
+#endif  // AV_WITH_CUDA
+
+namespace {
+
+struct Finished {
+  int exit_code{-1};
+  std::string output;
+};
+
+Finished run_to_end(const std::string& program, const std::vector<std::string>& arguments) {
+  auto spawned = avtest::ChildProcess::spawn(avtest::sibling_executable(program), arguments);
+  if (!spawned.ok()) throw avtest::Failure("spawning " + program + " failed: " + spawned.status().to_string());
+  avtest::ChildProcess process = spawned.take();
+  Finished finished;
+  finished.exit_code = process.wait();
+  finished.output = process.output();
+  return finished;
+}
+
+std::string endpoint(const Stack& stack) { return "127.0.0.1:" + std::to_string(stack.port); }
+
+FieldWriter virtual_fields(const Remote& remote, std::uint64_t tenant) {
+  FieldWriter fields;
+  fields.u64(av::kFieldVirtualId, remote.id.value());
+  fields.u64(av::kFieldVirtualGeneration, remote.generation);
+  fields.u64(av::kFieldTenantId, tenant);
+  fields.u64(av::kFieldTenantGeneration, 1);
+  return fields;
+}
+
+void assign_backing(Stack& stack, av::VirtualAcceleratorId id, std::uint64_t tenant, av::BackingId backing) {
+  FieldWriter fields = virtual_fields(fetch(stack, id), tenant);
+  fields.u64(av::kFieldBackingId, backing.value());
+  Stack::require(stack.call(av::MessageType::AssignBacking, fields));
+}
+
+#ifdef AV_WITH_CUDA
+// A live lease in the form an EXECUTE request presents it.
+struct Attached {
+  av::VirtualAcceleratorId id{};
+  std::uint64_t tenant{0};
+  std::uint64_t lease{0};
+  std::uint64_t lease_generation{0};
+};
+
+Attached attach_to(Stack& stack, av::VirtualAcceleratorId id, std::uint64_t tenant) {
+  auto lease = stack.call(av::MessageType::Attach, virtual_fields(fetch(stack, id), tenant));
+  Stack::require(lease);
+  return Attached{id, tenant, lease->u64(av::kFieldLeaseId).value_or(0),
+                  lease->u64(av::kFieldLeaseGeneration).value_or(0)};
+}
+
+av::Result<FieldReader> allocate_on(Stack& stack, const Attached& attached, std::uint64_t bytes) {
+  FieldWriter fields = virtual_fields(fetch(stack, attached.id), attached.tenant);
+  fields.u64(av::kFieldEpoch, stack.client.epoch().value());
+  fields.u64(av::kFieldLeaseId, attached.lease);
+  fields.u64(av::kFieldLeaseGeneration, attached.lease_generation);
+  fields.u64(av::kFieldOp, static_cast<std::uint64_t>(av::ExecutionOp::Allocate));
+  fields.u64(av::kFieldBytes, bytes);
+  return stack.call(av::MessageType::Execute, fields);
+}
+
+std::uint64_t allocated_bytes(Stack& stack, av::VirtualAcceleratorId id) {
+  FieldWriter fields;
+  fields.u64(av::kFieldVirtualId, id.value());
+  auto response = stack.call(av::MessageType::Query, fields);
+  Stack::require(response);
+  auto view = av::decode_view(response->bytes(av::kFieldViewBlob).value());
+  if (!view.ok()) throw avtest::Failure("view decode failed: " + view.status().to_string());
+  return view->allocated_bytes;
+}
+#endif  // AV_WITH_CUDA
+
+}  // namespace
+
+AV_TEST(multiprocess, agents_and_clients_have_replay_windows_of_their_own) {
+  AV_PHASE("SETUP");
+  Stack stack("windows");
+  stack.start_coordinator();
+  stack.start_agent();
+  AV_PHASE("VERIFY");
+  // Every client starts its request identities at the same small number.
+  for (int index = 0; index < 12; ++index) {
+    stack.connect();
+    AV_REQUIRE(create_tenant(stack, "tenant-" + std::to_string(index)) != 0);
+    stack.client.close();
+  }
+  stack.connect();
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, a_policy_option_at_a_restart_keeps_bindings_and_policy) {
+  AV_PHASE("SETUP");
+  Stack stack("option");
+  stack.start_coordinator({"--evidence-max-age-us", "3600000000"});
+  stack.start_agent();
+  stack.connect();
+  const std::uint64_t tenant = create_tenant(stack, "tenant-a");
+  const av::VirtualAcceleratorId id = create_virtual(stack, "va-a", tenant, 1u << 20);
+  const av::BackingRecord backing =
+      find_backing(list_backings(stack), av::Provenance::Synthetic, av::BackingClass::SyntheticMigratable);
+  assign_backing(stack, id, tenant, backing.id);
+  AV_PHASE("RESTART");
+  stack.shutdown();
+  stack.start_coordinator({"--transparency", "FULL"});
+  stack.connect();
+  AV_PHASE("VERIFY");
+  const Remote after = fetch(stack, id);
+  AV_EQUAL(after.state, av::VirtualLifecycleState::Provisioned);
+  AV_REQUIRE(after.backing == backing.id);
+  FieldWriter none;
+  auto shown = stack.call(av::MessageType::GetPolicy, none);
+  Stack::require(shown);
+  auto policy = av::decode_policy_blob(shown->bytes(av::kFieldPolicyBlob).value());
+  AV_RESULT(policy);
+  AV_EQUAL(policy->evidence_max_age_micros, 3600000000ull);
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, a_coordinator_without_its_port_leaves_the_state_alone) {
+  AV_PHASE("SETUP");
+  Stack stack("port");
+  stack.start_coordinator();
+  stack.connect();
+  AV_EQUAL(stack.client.epoch().value(), 1ull);
+  stack.shutdown();
+  auto holder = av::Listener::bind("127.0.0.1", 0, 4);
+  AV_RESULT(holder);
+  AV_PHASE("REFUSE");
+  const Finished refused = run_to_end(
+      "av_coordinator", {"--port", std::to_string(holder->port()), "--state-dir", stack.scratch.file("state")});
+  AV_REQUIRE_MSG(refused.exit_code != 0, refused.output);
+  AV_PHASE("VERIFY");
+  stack.start_coordinator();
+  stack.connect();
+  AV_EQUAL(stack.client.epoch().value(), 2ull);
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, an_agent_speaks_only_for_the_devices_it_presented) {
+  AV_PHASE("SETUP");
+  Stack stack("speaks");
+  stack.start_coordinator();
+  stack.start_agent();
+  stack.connect("stranger", av::Role::Agent);
+  auto stranger = std::move(stack.client);
+  stack.connect();
+  const av::BackingRecord backing =
+      find_backing(list_backings(stack), av::Provenance::Synthetic, av::BackingClass::SyntheticMigratable);
+  AV_REQUIRE(backing.available);
+  AV_PHASE("VERIFY");
+  FieldWriter lost;
+  lost.u64(av::kFieldPhysicalId, backing.physical.value());
+  lost.u64(av::kFieldPhysicalGeneration, backing.physical_generation.value());
+  AV_OK(Stack::expect_failure(stranger.call(av::MessageType::PhysicalLost, lost), StatusCode::NotAuthorized));
+  AV_REQUIRE(
+      find_backing(list_backings(stack), av::Provenance::Synthetic, av::BackingClass::SyntheticMigratable).available);
+  stranger.close();
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, an_answer_that_does_not_fit_costs_the_request_only) {
+  AV_PHASE("SETUP");
+  Stack stack("large");
+  stack.start_coordinator({"--no-persist"});
+  stack.connect();
+  const std::uint64_t tenant = create_tenant(stack, "tenant-a");
+  for (int index = 0; index < 2500; ++index) {
+    create_virtual(stack, "va-" + std::to_string(index), tenant, 1u << 20);
+  }
+  AV_PHASE("VERIFY");
+  FieldWriter none;
+  AV_OK(Stack::expect_failure(stack.call(av::MessageType::ListVirtual, none), StatusCode::FrameTooLarge));
+  FieldWriter audit;
+  auto report = stack.call(av::MessageType::Audit, audit);
+  Stack::require(report);
+  AV_REQUIRE(report->boolean(av::kFieldClean).value_or(false));
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, a_refused_connection_learns_the_reason) {
+  AV_PHASE("SETUP");
+  Stack stack("ceiling");
+  stack.start_coordinator({"--max-connections", "1"});
+  stack.connect();
+  AV_PHASE("VERIFY");
+  av::ClientOptions options;
+  options.host = "127.0.0.1";
+  options.port = stack.port;
+  options.name = "one-too-many";
+  AV_CODE(av::ControlClient::connect(options), StatusCode::LimitExceeded);
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, programs_refuse_arguments_they_do_not_understand) {
+  AV_PHASE("SETUP");
+  Stack stack("arguments");
+  stack.start_coordinator();
+  stack.connect();
+  AV_PHASE("CLI");
+  const std::vector<std::vector<std::string>> refused = {
+      {"policy", "sho"},
+      {"policy", "set", "--synthetic", "maybe"},
+      {"tenant", "create", "--nmae", "typo"},
+      {"virtual", "create", "--name", "va", "--tenant-id", "12x", "--tenant-generation", "1"},
+      {"virtual", "create", "--name", "va", "--tenant-id", "1", "--tenant-generation", "1", "--memory-bytes", "1GB"},
+  };
+  for (const std::vector<std::string>& words : refused) {
+    std::vector<std::string> arguments = {"--coordinator", endpoint(stack)};
+    arguments.insert(arguments.end(), words.begin(), words.end());
+    const Finished finished = run_to_end("av_cli", arguments);
+    AV_REQUIRE_MSG(finished.exit_code == 2, words[0] + " " + words[1] + ": " + finished.output);
+  }
+  // A stale epoch presented by the operator is refused by the coordinator.
+  AV_EQUAL(run_to_end("av_cli", {"--coordinator", endpoint(stack), "tenant", "create", "--name", "t", "--epoch", "9"})
+               .exit_code,
+           1);
+  AV_EQUAL(run_to_end("av_cli", {"--coordinator", endpoint(stack), "tenant", "create", "--name", "t"}).exit_code, 0);
+  FieldWriter none;
+  auto policy = stack.call(av::MessageType::GetPolicy, none);
+  Stack::require(policy);
+  AV_EQUAL(policy->u64(av::kFieldPolicyGeneration).value_or(0), 1ull);
+  AV_PHASE("SERVICES");
+  AV_EQUAL(run_to_end("av_coordinator", {"--help"}).exit_code, 0);
+  AV_EQUAL(run_to_end("av_agent", {"--help"}).exit_code, 0);
+  AV_EQUAL(run_to_end("av_coordinator", {"--no-persist", "--port", "1x"}).exit_code, 2);
+  AV_EQUAL(run_to_end("av_coordinator", {"--no-persist", "--port", "0", "--torn-tail", "ignore"}).exit_code, 2);
+  AV_EQUAL(run_to_end("av_agent", {"--coordinator", "127.0.0.1:99999"}).exit_code, 2);
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+#ifdef AV_WITH_CUDA
+AV_TEST(multiprocess, device_allocations_do_not_outlive_what_they_were_made_for) {
+  AV_PHASE("SETUP");
+  Stack stack("cudabudget");
+  stack.start_coordinator({"--transparency", "FULL"});
+  stack.start_agent();
+  stack.connect();
+  const av::BackingRecord shared =
+      find_backing(list_backings(stack), av::Provenance::Real, av::BackingClass::CooperativeShared);
+  if (!shared.id.valid()) {
+    stack.shutdown();
+    AV_SKIP("no real accelerator is present on this host, so the CUDA path cannot be exercised");
+  }
+  constexpr std::uint64_t kCeiling = 1u << 20;
+  const std::uint64_t tenant = create_tenant(stack, "tenant-a");
+  const av::VirtualAcceleratorId id = create_virtual(stack, "va-a", tenant, kCeiling);
+  assign_backing(stack, id, tenant, shared.id);
+  const Attached attached = attach_to(stack, id, tenant);
+  Stack::require(allocate_on(stack, attached, kCeiling));
+  AV_EQUAL(allocated_bytes(stack, id), kCeiling);
+  AV_PHASE("KILL");
+  stack.stop_agent();
+  stack.start_agent("second-agent");
+  // The memory went with the first agent, so the whole ceiling is free again.
+  Stack::require(allocate_on(stack, attached, kCeiling));
+  AV_PHASE("SUSPEND");
+  FieldWriter detach = virtual_fields(fetch(stack, id), tenant);
+  detach.u64(av::kFieldLeaseId, attached.lease);
+  detach.u64(av::kFieldLeaseGeneration, attached.lease_generation);
+  Stack::require(stack.call(av::MessageType::Detach, detach));
+  Stack::require(stack.call(av::MessageType::SuspendVirtual, virtual_fields(fetch(stack, id), tenant)));
+  AV_EQUAL(allocated_bytes(stack, id), 0ull);
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+
+AV_TEST(multiprocess, the_cuda_proof_checks_what_the_device_returned) {
+  AV_PHASE("SETUP");
+  Stack stack("cudaproof");
+  stack.start_coordinator({"--transparency", "FULL"});
+  stack.start_agent();
+  stack.connect();
+  const av::BackingRecord shared =
+      find_backing(list_backings(stack), av::Provenance::Real, av::BackingClass::CooperativeShared);
+  if (!shared.id.valid()) {
+    stack.shutdown();
+    AV_SKIP("no real accelerator is present on this host, so the CUDA path cannot be exercised");
+  }
+  const std::uint64_t tenant = create_tenant(stack, "tenant-a");
+  const av::VirtualAcceleratorId id = create_virtual(stack, "va-a", tenant, 8u << 20);
+  assign_backing(stack, id, tenant, shared.id);
+  const Attached attached = attach_to(stack, id, tenant);
+  AV_PHASE("EXECUTE");
+  // The buffers of the second run are larger than one frame.
+  for (const char* count : {"4096", "300000"}) {
+    const Finished proof = run_to_end(
+        "av_cli", {"--coordinator", endpoint(stack), "cuda", "proof", "--virtual", id.str(), "--virtual-generation",
+                   std::to_string(fetch(stack, id).generation), "--tenant", av::TenantId::from_value(tenant).str(),
+                   "--tenant-generation", "1", "--lease", av::LeaseId::from_value(attached.lease).str(),
+                   "--lease-generation", std::to_string(attached.lease_generation), "--count", count});
+    AV_REQUIRE_MSG(proof.exit_code == 0 && proof.output.find("result=PASS") != std::string::npos, proof.output);
+  }
+  AV_EQUAL(allocated_bytes(stack, id), 0ull);
+  AV_PHASE("SHUTDOWN");
+  stack.shutdown();
+}
+#endif  // AV_WITH_CUDA

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -38,6 +39,7 @@ struct Options {
   std::string name{"av-agent"};
   std::string backends{"synthetic"};
   bool probe_only{false};
+  bool help{false};
 };
 
 void print_usage() {
@@ -60,19 +62,16 @@ bool parse_options(int argc, char** argv, Options& options) {
       return true;
     };
     if (arg == "--help" || arg == "-h") {
-      print_usage();
-      return false;
+      options.help = true;
+      return true;
     }
     if (arg == "--coordinator") {
       std::string endpoint;
       if (!next(endpoint)) return false;
-      const std::size_t colon = endpoint.rfind(':');
-      if (colon == std::string::npos) {
-        std::fprintf(stderr, "av_agent: --coordinator expects HOST:PORT\n");
+      if (!av::app::parse_endpoint(endpoint, options.host, options.port)) {
+        std::fprintf(stderr, "av_agent: --coordinator expects HOST:PORT, not '%s'\n", endpoint.c_str());
         return false;
       }
-      options.host = endpoint.substr(0, colon);
-      options.port = static_cast<std::uint16_t>(std::strtoul(endpoint.c_str() + colon + 1, nullptr, 10));
     } else if (arg == "--name") {
       if (!next(options.name)) return false;
     } else if (arg == "--backends") {
@@ -123,6 +122,9 @@ Response execute_on_backend(av::BackendAdapter& backend, const FieldReader& read
   if (auto value = reader.u64(av::kFieldBytes); value.has_value()) request.bytes = *value;
   if (auto value = reader.u64(av::kFieldHandle); value.has_value()) request.handle = *value;
   if (auto value = reader.u64(av::kFieldCount); value.has_value()) {
+    if (*value > std::numeric_limits<std::uint32_t>::max()) {
+      return Response::failure(StatusCode::InvalidArgument, "the element count is outside the supported range");
+    }
     request.count = static_cast<std::uint32_t>(*value);
   }
   if (auto values = reader.list_u64(av::kFieldHandles); values.has_value()) request.handles = *values;
@@ -151,6 +153,10 @@ Response execute_on_backend(av::BackendAdapter& backend, const FieldReader& read
 int main(int argc, char** argv) {
   Options options;
   if (!parse_options(argc, argv, options)) return 2;
+  if (options.help) {
+    print_usage();
+    return 0;
+  }
 
   std::vector<std::unique_ptr<av::BackendAdapter>> adapters;
   for (const std::string& name : split_list(options.backends)) {
@@ -224,12 +230,8 @@ int main(int argc, char** argv) {
   }
 
   auto respond = [&client](const av::FrameStream::Frame& frame, const Response& response) {
-    const Status sent = client.channel().send(
-        static_cast<std::uint16_t>(
-            av::response_for(static_cast<av::MessageType>(frame.header.type))),
-        av::RequestId::from_value(frame.header.request),
-        ByteSpan{response.payload.data(), response.payload.size()}, response.flags | av::kFlagResponse);
-    return sent;
+    return av::app::send_response(client.channel(), static_cast<av::MessageType>(frame.header.type),
+                                  av::RequestId::from_value(frame.header.request), response);
   };
 
   auto handle_inbound = [&](const av::FrameStream::Frame& frame) {

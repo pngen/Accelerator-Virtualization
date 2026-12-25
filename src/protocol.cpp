@@ -254,11 +254,9 @@ void FrameStream::reset() {
 }
 
 Status FrameStream::feed(ByteSpan chunk, std::vector<Frame>& out) {
-  if (buffered() + chunk.size() > static_cast<std::size_t>(max_payload_) + kFrameHeaderSize) {
-    return Status(StatusCode::FrameTooLarge,
-                  "buffered frame data would exceed the maximum frame size of " + std::to_string(max_payload_) +
-                      " byte(s)");
-  }
+  // Every complete frame is taken out below and an oversized one is refused by
+  // its header, so what stays buffered is always less than one legal frame. A
+  // chunk may hold the end of one frame and the start of the next.
   buffer_.insert(buffer_.end(), chunk.begin(), chunk.end());
 
   for (;;) {
@@ -414,6 +412,44 @@ std::vector<Byte> FieldWriter::take() const {
   return out.take();
 }
 
+namespace {
+
+// Whether a field payload has exactly the shape its type declares. Checked
+// once for every field, so no accessor reads past a payload or takes a damaged
+// field for a zero.
+bool payload_is_well_formed(FieldType type, ByteSpan payload) {
+  const std::size_t size = payload.size();
+  switch (type) {
+    case FieldType::U64:
+    case FieldType::I64:
+      return size == 8;
+    case FieldType::Bool:
+      return size == 1 && static_cast<std::uint8_t>(payload[0]) <= 1u;
+    case FieldType::Str:
+    case FieldType::Bytes:
+      return size >= 4 && size - 4 == get_u32(payload, 0);
+    case FieldType::ListU64:
+      return size >= 4 && (size - 4) % 8 == 0 && (size - 4) / 8 == get_u32(payload, 0);
+    case FieldType::ListStr:
+    case FieldType::ListNested: {
+      if (size < 4) return false;
+      const std::uint32_t count = get_u32(payload, 0);
+      std::size_t offset = 4;
+      for (std::uint32_t i = 0; i < count; ++i) {
+        if (size - offset < 4) return false;
+        const std::uint32_t length = get_u32(payload, offset);
+        offset += 4;
+        if (size - offset < length) return false;
+        offset += length;
+      }
+      return offset == size;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 Result<FieldReader> FieldReader::create(ByteSpan data, DecodeLimits limits) {
   FieldReader reader;
   reader.owned_.assign(data.begin(), data.end());
@@ -431,6 +467,9 @@ Result<FieldReader> FieldReader::create(ByteSpan data, DecodeLimits limits) {
     }
     auto payload = in.raw_field();
     if (!payload.ok()) return payload.status();
+    if (!payload_is_well_formed(static_cast<FieldType>(*type), *payload)) {
+      return Status(StatusCode::MalformedFrame, "field " + std::to_string(*key) + " does not have the shape of its type");
+    }
     if (reader.fields_.find(*key) != reader.fields_.end()) {
       return Status(StatusCode::ProtocolViolation, "field map repeats key " + std::to_string(*key));
     }

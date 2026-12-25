@@ -8,14 +8,16 @@
 //   state.avj   append-only journal of per-record upserts
 //
 // A mutation appends one bounded record per changed entity, so a single
-// mutation costs O(changed records) rather than O(total state). Recovery
-// replays the journal over the last snapshot. Compaction rewrites the snapshot
-// atomically and truncates the journal.
+// mutation costs O(changed records) rather than O(total state). The records of
+// one mutation are announced by a group record, so recovery applies all of
+// them or none. Recovery replays the journal over the last snapshot.
+// Compaction rewrites the snapshot atomically and truncates the journal.
 #include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -42,6 +45,13 @@ constexpr std::size_t kJournalRecordPrefixSize = 9;  // kind byte + u64 identity
 // Bounds a single journal record. This is a persistence bound, deliberately
 // independent of the network frame bound.
 constexpr std::uint32_t kMaxJournalRecord = 16u * 1024u * 1024u;
+// Announces the records of one mutation: its identity field counts them and
+// its body holds their size in bytes. It lies outside the entity kinds, and a
+// journal written without it is still read record by record.
+constexpr std::uint8_t kJournalGroupKind = 0x47;
+// A journal record and a snapshot hold the same entities, so both are read
+// with the same bounds.
+constexpr DecodeLimits kRecordLimits{64u * 1024u, 1024u * 1024u, 1u << 22, 32};
 
 std::string describe_errno(int code) { return "errno " + std::to_string(code); }
 
@@ -58,7 +68,13 @@ Status ensure_directory(const std::string& path) {
 Result<std::vector<Byte>> read_file_bytes(const std::string& path, bool* exists) {
   if (exists != nullptr) *exists = false;
   std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) return std::vector<Byte>{};
+  if (file == nullptr) {
+    // Only a file that is not there is an empty one. Anything else is state
+    // that exists and cannot be read, and must never be taken for a new start.
+    const int reason = errno;
+    if (reason == ENOENT) return std::vector<Byte>{};
+    return Status(StatusCode::IoFailure, "cannot open '" + path + "' for reading: " + describe_errno(reason));
+  }
   if (exists != nullptr) *exists = true;
 
   std::vector<Byte> out;
@@ -92,6 +108,19 @@ Status sync_file(std::FILE* file, bool durable) {
   return Status{};
 }
 
+#ifndef _WIN32
+// A new or replaced directory entry is durable only with its directory.
+Status sync_directory_of(const std::string& path) {
+  const std::string directory = std::filesystem::path(path).parent_path().string();
+  const int handle = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY);
+  if (handle < 0) return Status(StatusCode::IoFailure, "cannot open the directory of '" + path + "'");
+  const int synced = ::fsync(handle);
+  ::close(handle);
+  if (synced != 0) return Status(StatusCode::IoFailure, "cannot sync the directory of '" + path + "'");
+  return Status{};
+}
+#endif
+
 Status write_file_atomic(const std::string& path, ByteSpan data, bool durable) {
   const std::string temporary = path + ".tmp";
   std::FILE* file = std::fopen(temporary.c_str(), "wb");
@@ -106,8 +135,9 @@ Status write_file_atomic(const std::string& path, ByteSpan data, bool durable) {
     }
   }
   const Status sync = sync_file(file, durable);
-  std::fclose(file);
+  const bool closed = std::fclose(file) == 0;
   if (!sync.ok()) return sync;
+  if (!closed) return Status(StatusCode::IoFailure, "closing '" + temporary + "' failed");
 
 #ifdef _WIN32
   if (::MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
@@ -117,6 +147,7 @@ Status write_file_atomic(const std::string& path, ByteSpan data, bool durable) {
   std::error_code ec;
   std::filesystem::rename(temporary, path, ec);
   if (ec) return Status(StatusCode::IoFailure, "atomic replace of '" + path + "' failed: " + ec.message());
+  if (durable) return sync_directory_of(path);
 #endif
   return Status{};
 }
@@ -133,7 +164,8 @@ Status append_file_bytes(const std::string& path, ByteSpan data, bool durable) {
     return Status(StatusCode::IoFailure, "short append to '" + path + "'");
   }
   const Status sync = sync_file(file, durable);
-  std::fclose(file);
+  const bool closed = std::fclose(file) == 0;
+  if (sync.ok() && !closed) return Status(StatusCode::IoFailure, "closing '" + path + "' failed");
   return sync;
 }
 
@@ -209,6 +241,9 @@ Status apply_record(VirtualizationState& state, EntityKind kind, Decoder& body) 
     case EntityKind::Audit: {
       auto record = decode_audit(body);
       if (!record.ok()) return record.status();
+      // A journal can be older than the snapshot it is replayed over: every
+      // other record is an upsert, but this entry is in the tail already.
+      if (!state.audit.empty() && record->id <= state.audit.back().id) return Status{};
       state.audit.push_back(record.take());
       while (state.audit.size() > AuditLog::kCapacity) state.audit.erase(state.audit.begin());
       return Status{};
@@ -216,6 +251,7 @@ Status apply_record(VirtualizationState& state, EntityKind kind, Decoder& body) 
     case EntityKind::Decision: {
       auto record = decode_decision(body);
       if (!record.ok()) return record.status();
+      if (!state.decisions.empty() && record->id <= state.decisions.back().id) return Status{};
       state.decisions.push_back(record.take());
       while (state.decisions.size() > kDecisionCapacity) state.decisions.erase(state.decisions.begin());
       return Status{};
@@ -326,19 +362,50 @@ std::vector<EncodedChange> encode_changes(const VirtualizationState& state, cons
   return out;
 }
 
-std::vector<Byte> frame_journal_record(const EncodedChange& change) {
-  std::vector<Byte> payload;
-  payload.reserve(change.body.size() + kJournalRecordPrefixSize);
-  payload.push_back(static_cast<Byte>(static_cast<std::uint8_t>(change.kind)));
-  put_u64(payload, change.id);
-  payload.insert(payload.end(), change.body.begin(), change.body.end());
+// Every record is read back before any of them is written: one record the
+// decoder refuses would make the whole durable state unreadable.
+Status check_readable(const std::vector<EncodedChange>& encoded) {
+  VirtualizationState scratch;
+  for (const EncodedChange& change : encoded) {
+    if (change.body.size() > kMaxJournalRecord - kJournalRecordPrefixSize) {
+      return Status(StatusCode::SerializationFailure,
+                    std::string("a ") + std::string(entity_kind_name(change.kind)) + " record of " +
+                        std::to_string(change.body.size()) + " byte(s) exceeds the durable record bound");
+    }
+    Decoder body(ByteSpan{change.body.data(), change.body.size()}, kRecordLimits);
+    const Status readable = apply_record(scratch, change.kind, body);
+    if (!readable.ok()) {
+      return Status(StatusCode::SerializationFailure, std::string("a ") + std::string(entity_kind_name(change.kind)) +
+                                                          " record could not be read back: " + readable.to_string());
+    }
+  }
+  return Status{};
+}
 
+std::vector<Byte> frame_journal_payload(const std::vector<Byte>& payload) {
   std::vector<Byte> out;
   out.reserve(payload.size() + kJournalRecordHeaderSize);
   put_u32(out, static_cast<std::uint32_t>(payload.size()));
   put_u32(out, Crc32c::compute(payload.data(), payload.size()));
   out.insert(out.end(), payload.begin(), payload.end());
   return out;
+}
+
+std::vector<Byte> frame_journal_group(std::size_t records, std::size_t bytes) {
+  std::vector<Byte> payload;
+  payload.push_back(static_cast<Byte>(kJournalGroupKind));
+  put_u64(payload, records);
+  put_u64(payload, bytes);
+  return frame_journal_payload(payload);
+}
+
+std::vector<Byte> frame_journal_record(const EncodedChange& change) {
+  std::vector<Byte> payload(1, static_cast<Byte>(static_cast<std::uint8_t>(change.kind)));
+  payload.reserve(change.body.size() + kJournalRecordPrefixSize);
+  put_u64(payload, change.id);
+  payload.insert(payload.end(), change.body.begin(), change.body.end());
+
+  return frame_journal_payload(payload);
 }
 
 std::vector<Byte> encode_snapshot_file(const VirtualizationState& state) {
@@ -397,7 +464,8 @@ class FileDurableStore final : public DurableStore {
     auto journal = read_file_bytes(journal_path_, &exists);
     if (!journal.ok()) return journal.status();
     journal_bytes_ = exists ? journal->size() : 0;
-    journal_initialized_ = exists;
+    // An empty file has no header yet, so the first append still writes one.
+    journal_initialized_ = journal_bytes_ >= kJournalHeaderSize;
     opened_ = true;
     return Status{};
   }
@@ -409,6 +477,8 @@ class FileDurableStore final : public DurableStore {
 
     const std::vector<EncodedChange> encoded = encode_changes(state, changes);
     if (encoded.empty()) return Status{};
+    const Status readable = check_readable(encoded);
+    if (!readable.ok()) return readable;
 
     if (!journal_initialized_) {
       const std::vector<Byte> header = journal_header_bytes();
@@ -422,13 +492,32 @@ class FileDurableStore final : public DurableStore {
     // One append and one durable sync per mutation: every record of the
     // mutation is on disk before the operation reports success, and the cost is
     // one flush rather than one per record.
+    // Without a base that was loaded or compacted the header record is that
+    // base, and stands by itself in front of the group.
     std::vector<Byte> batch;
+    std::vector<Byte> grouped;
+    std::size_t records = 0;
     for (const EncodedChange& change : encoded) {
       const std::vector<Byte> record = frame_journal_record(change);
-      batch.insert(batch.end(), record.begin(), record.end());
+      if (!has_base_ && change.kind == EntityKind::Header) {
+        batch.insert(batch.end(), record.begin(), record.end());
+        continue;
+      }
+      grouped.insert(grouped.end(), record.begin(), record.end());
+      ++records;
     }
+    if (records > 1) {
+      const std::vector<Byte> group = frame_journal_group(records, grouped.size());
+      batch.insert(batch.end(), group.begin(), group.end());
+    }
+    batch.insert(batch.end(), grouped.begin(), grouped.end());
     const Status status = append_file_bytes(journal_path_, ByteSpan{batch.data(), batch.size()}, options_.durable_sync);
-    if (!status.ok()) return status;
+    if (!status.ok()) {
+      // Whatever part of a refused mutation reached the file must not be found
+      // by a later recovery.
+      cut_journal(journal_bytes_);
+      return status;
+    }
     write_count_ += encoded.size();
     bytes_written_ += batch.size();
     journal_bytes_ += batch.size();
@@ -440,8 +529,10 @@ class FileDurableStore final : public DurableStore {
     const std::size_t threshold =
         std::max(options_.compaction_journal_bytes, last_snapshot_bytes_ * 2);
     if (journal_bytes_ > threshold) {
+      // The mutation is durable in the journal already. A compaction that
+      // fails loses nothing and is tried again with the next mutation.
       const Status compacted = compact(state);
-      if (!compacted.ok()) return compacted;
+      (void)compacted;
     }
     return Status{};
   }
@@ -450,10 +541,14 @@ class FileDurableStore final : public DurableStore {
     if (!options_.enabled) return Status{};
     if (!opened_) return Status(StatusCode::NotReady, "durable store is not open");
     const std::vector<Byte> bytes = encode_snapshot_file(state);
+    if (bytes.size() - kSnapshotHeaderSize > std::numeric_limits<std::uint32_t>::max()) {
+      return Status(StatusCode::SerializationFailure, "the state is larger than a snapshot file can declare");
+    }
     const Status written =
         write_file_atomic(snapshot_path_, ByteSpan{bytes.data(), bytes.size()}, options_.durable_sync);
     if (!written.ok()) return written;
     snapshot_present_ = true;
+    has_base_ = true;
     last_snapshot_bytes_ = bytes.size();
     ++write_count_;
     bytes_written_ += bytes.size();
@@ -489,18 +584,30 @@ class FileDurableStore final : public DurableStore {
     auto journal = read_file_bytes(journal_path_, &exists);
     if (!journal.ok()) return journal.status();
     if (exists && !journal->empty()) {
-      bool discarded_tail = false;
-      const Status replayed = replay_journal(state, ByteSpan{journal->data(), journal->size()}, discarded_tail);
+      std::size_t torn_at = journal->size();
+      const Status replayed = replay_journal(state, ByteSpan{journal->data(), journal->size()}, torn_at);
       if (!replayed.ok()) return replayed;
-      discarded_tail_ = discarded_tail;
-      loaded_anything = true;
+      if (torn_at != journal->size()) {
+        // The discarded tail leaves the file too: records appended behind it
+        // could never be read.
+        const Status cut = cut_journal(torn_at);
+        if (!cut.ok()) return cut;
+        journal_bytes_ = torn_at;
+      }
+      // A journal that holds no record yet, because the first mutation never
+      // became durable, says nothing about the state.
+      if (torn_at > kJournalHeaderSize) loaded_anything = true;
     }
 
     // A store that holds nothing yet is not corrupt: it is simply empty, and
     // the runtime assigns the first epoch when it starts.
-    if (!loaded_anything) return state;
+    if (!loaded_anything) {
+      has_base_ = true;
+      return state;
+    }
     const Status valid = validate_state(state);
     if (!valid.ok()) return valid;
+    has_base_ = true;
     return state;
   }
 
@@ -524,7 +631,14 @@ class FileDurableStore final : public DurableStore {
   std::size_t pending_changes() const override { return 0; }
 
  private:
-  Status replay_journal(VirtualizationState& state, ByteSpan bytes, bool& discarded_tail) {
+  Status cut_journal(std::size_t size) {
+    std::error_code ec;
+    std::filesystem::resize_file(journal_path_, size, ec);
+    if (ec) return Status(StatusCode::IoFailure, "cannot cut '" + journal_path_ + "': " + ec.message());
+    return Status{};
+  }
+
+  Status replay_journal(VirtualizationState& state, ByteSpan bytes, std::size_t& torn_at) {
     if (bytes.size() < kJournalHeaderSize) {
       return Status(StatusCode::TruncatedState, "journal file is shorter than its header");
     }
@@ -540,7 +654,7 @@ class FileDurableStore final : public DurableStore {
     while (offset < bytes.size()) {
       const std::size_t remaining = bytes.size() - offset;
       if (remaining < kJournalRecordHeaderSize) {
-        return handle_torn(discarded_tail, "journal ends inside a record header");
+        return handle_torn(offset, torn_at, "journal ends inside a record header");
       }
       const std::uint32_t length = get_u32(bytes, offset);
       const std::uint32_t crc = get_u32(bytes, offset + 4);
@@ -549,7 +663,7 @@ class FileDurableStore final : public DurableStore {
                       "journal record declares an invalid length of " + std::to_string(length) + " byte(s)");
       }
       if (remaining - kJournalRecordHeaderSize < length) {
-        return handle_torn(discarded_tail, "journal ends inside a record payload");
+        return handle_torn(offset, torn_at, "journal ends inside a record payload");
       }
       const ByteSpan payload = bytes.subspan(offset + kJournalRecordHeaderSize, length);
       if (Crc32c::compute(payload.data(), payload.size()) != crc) {
@@ -557,10 +671,23 @@ class FileDurableStore final : public DurableStore {
                       "journal record at offset " + std::to_string(offset) + " failed its integrity check");
       }
       const auto kind_raw = static_cast<std::uint8_t>(payload[0]);
+      if (kind_raw == kJournalGroupKind) {
+        Decoder group(payload.subspan(kJournalRecordPrefixSize));
+        auto size = group.u64();
+        if (!size.ok() || !group.at_end()) {
+          return Status(StatusCode::CorruptState, "journal group record is malformed");
+        }
+        const std::size_t behind = offset + kJournalRecordHeaderSize + length;
+        if (*size > bytes.size() - behind) {
+          return handle_torn(offset, torn_at, "journal ends inside the records of one mutation");
+        }
+        offset = behind;
+        continue;
+      }
       if (kind_raw > static_cast<std::uint8_t>(EntityKind::Request)) {
         return Status(StatusCode::CorruptState, "journal record carries an out-of-domain entity kind");
       }
-      Decoder body(payload.subspan(kJournalRecordPrefixSize));
+      Decoder body(payload.subspan(kJournalRecordPrefixSize), kRecordLimits);
       const Status applied = apply_record(state, static_cast<EntityKind>(kind_raw), body);
       if (!applied.ok()) return applied;
       offset += kJournalRecordHeaderSize + length;
@@ -568,12 +695,12 @@ class FileDurableStore final : public DurableStore {
     return Status{};
   }
 
-  Status handle_torn(bool& discarded_tail, const char* detail) {
+  Status handle_torn(std::size_t offset, std::size_t& torn_at, const char* detail) {
     if (options_.torn_tail == StoreOptions::TornTail::Reject) {
       return Status(StatusCode::TruncatedState,
                     std::string(detail) + "; refusing to reinterpret an incomplete durable record");
     }
-    discarded_tail = true;
+    torn_at = offset;
     return Status{};
   }
 
@@ -583,7 +710,7 @@ class FileDurableStore final : public DurableStore {
   bool opened_{false};
   bool snapshot_present_{false};
   bool journal_initialized_{false};
-  bool discarded_tail_{false};
+  bool has_base_{false};
   std::size_t journal_bytes_{0};
   std::size_t last_snapshot_bytes_{0};
   std::uint64_t bytes_written_{0};
@@ -604,8 +731,10 @@ class MemoryDurableStore final : public DurableStore {
   Status apply(const VirtualizationState& state, const ChangeSet& changes) override {
     if (!opened_) return Status(StatusCode::NotReady, "durable store is not open");
     const std::vector<EncodedChange> encoded = encode_changes(state, changes);
+    const Status readable = check_readable(encoded);
+    if (!readable.ok()) return readable;
     for (const EncodedChange& change : encoded) {
-      Decoder body(ByteSpan{change.body.data(), change.body.size()});
+      Decoder body(ByteSpan{change.body.data(), change.body.size()}, kRecordLimits);
       const Status applied = apply_record(state_, change.kind, body);
       if (!applied.ok()) return applied;
     }

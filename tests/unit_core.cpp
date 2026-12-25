@@ -2,6 +2,8 @@
 // Copyright 2026 Summon Software Labs. Apache License 2.0.
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -17,12 +19,6 @@ namespace {
 using av::Byte;
 using av::StatusCode;
 using av::Status;
-
-std::vector<Byte> bytes_of(std::string_view text) {
-  std::vector<Byte> out(text.size());
-  for (std::size_t i = 0; i < text.size(); ++i) out[i] = static_cast<Byte>(text[i]);
-  return out;
-}
 
 av::VirtualizationState sample_state() {
   av::VirtualizationState state;
@@ -487,4 +483,274 @@ AV_TEST(codec, field_map_rejects_duplicate_keys_and_trailing_bytes) {
   trailing.push_back(static_cast<Byte>(0));
   auto trailing_reader = av::FieldReader::create(av::ByteSpan{trailing.data(), trailing.size()});
   AV_REQUIRE(!trailing_reader.ok());
+}
+
+namespace {
+
+std::vector<char> read_all(const std::string& path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input.good()) throw avtest::Failure("cannot read " + path);
+  return std::vector<char>(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+void write_all(const std::string& path, const std::vector<char>& bytes) {
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (!output.good()) throw avtest::Failure("cannot write " + path);
+}
+
+// Offsets of the framed records of a journal file.
+std::vector<std::size_t> record_offsets(const std::vector<char>& journal) {
+  std::vector<std::size_t> out;
+  std::size_t offset = 8;
+  while (offset + 8 <= journal.size()) {
+    out.push_back(offset);
+    const auto bytes = av::byte_span(journal);
+    offset += 8 + av::get_u32(bytes, offset);
+  }
+  return out;
+}
+
+av::StoreOptions store_in(const avtest::ScratchDirectory& scratch) {
+  av::StoreOptions options;
+  options.directory = scratch.path();
+  options.enabled = true;
+  return options;
+}
+
+av::ChangeSet tenant_and_virtual() {
+  av::ChangeSet changes;
+  changes.header = true;
+  changes.tenants.push_back(av::TenantId::from_value(1));
+  changes.virtuals.push_back(av::VirtualAcceleratorId::from_value(4));
+  return changes;
+}
+
+std::vector<Byte> one_field(av::FieldType type, const std::vector<Byte>& payload) {
+  av::Encoder encoder;
+  encoder.u32(1);
+  encoder.u16(av::kFieldReason);
+  encoder.u8(static_cast<std::uint8_t>(type));
+  encoder.raw(av::ByteSpan{payload.data(), payload.size()});
+  return encoder.take();
+}
+
+}  // namespace
+
+AV_TEST(persistence, state_that_cannot_be_read_is_not_an_empty_state) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("unreadable");
+  // A directory in place of the snapshot: the name exists and does not open.
+  std::filesystem::create_directory(scratch.file("state.avs"));
+  AV_PHASE("VERIFY");
+  auto store = av::make_file_store(store_in(scratch));
+  const av::Status opened = store->open();
+  AV_REQUIRE_MSG(!opened.ok() || !store->load().ok(), "an unreadable snapshot was taken for a missing one");
+}
+
+AV_TEST(persistence, a_mutation_is_recovered_whole_or_not_at_all) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("group");
+  auto store = av::make_file_store(store_in(scratch));
+  AV_OK(store->open());
+  AV_RESULT(store->load());
+  AV_OK(store->apply(sample_state(), tenant_and_virtual()));
+  AV_PHASE("TEAR");
+  // The last record of the mutation is missing, and the file ends exactly
+  // where a record ends.
+  const std::string journal = scratch.file("state.avj");
+  std::vector<char> bytes = read_all(journal);
+  bytes.resize(record_offsets(bytes).back());
+  write_all(journal, bytes);
+  AV_PHASE("VERIFY");
+  AV_CODE(store->load(), StatusCode::TruncatedState);
+  av::StoreOptions tolerant = store_in(scratch);
+  tolerant.torn_tail = av::StoreOptions::TornTail::Discard;
+  auto discarding = av::make_file_store(tolerant);
+  AV_OK(discarding->open());
+  auto loaded = discarding->load();
+  AV_RESULT(loaded);
+  AV_EQUAL(loaded->tenants.size(), static_cast<std::size_t>(0));
+  AV_REQUIRE(!loaded->epoch.valid());
+}
+
+AV_TEST(persistence, a_journal_without_a_record_is_an_empty_state) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("header");
+  {
+    auto store = av::make_file_store(store_in(scratch));
+    AV_OK(store->open());
+    AV_OK(store->apply(sample_state(), tenant_and_virtual()));
+  }
+  // The first mutation created the file and never reached it.
+  std::filesystem::resize_file(scratch.file("state.avj"), 8);
+  AV_PHASE("VERIFY");
+  auto created = av::make_runtime(av::RuntimeOptions{}, store_in(scratch), nullptr);
+  AV_RESULT(created);
+  AV_EQUAL(created.value()->epoch().value(), 1ull);
+}
+
+AV_TEST(persistence, a_discarded_tail_does_not_stay_in_the_journal) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("cut");
+  av::StoreOptions options = store_in(scratch);
+  options.torn_tail = av::StoreOptions::TornTail::Discard;
+  const av::VirtualizationState state = sample_state();
+  {
+    auto store = av::make_file_store(options);
+    AV_OK(store->open());
+    AV_OK(store->compact(state));
+    AV_OK(store->apply(state, tenant_and_virtual()));
+  }
+  const std::string journal = scratch.file("state.avj");
+  std::filesystem::resize_file(journal, std::filesystem::file_size(journal) - 3);
+  AV_PHASE("APPEND");
+  {
+    auto store = av::make_file_store(options);
+    AV_OK(store->open());
+    AV_RESULT(store->load());
+    AV_OK(store->apply(state, tenant_and_virtual()));
+  }
+  AV_PHASE("VERIFY");
+  auto store = av::make_file_store(options);
+  AV_OK(store->open());
+  auto loaded = store->load();
+  AV_RESULT(loaded);
+  AV_EQUAL(av::state_fingerprint(loaded.value()), av::state_fingerprint(state));
+}
+
+AV_TEST(persistence, a_failed_compaction_does_not_refuse_a_durable_mutation) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("compaction");
+  av::StoreOptions options = store_in(scratch);
+  options.compaction_journal_bytes = 1;
+  auto store = av::make_file_store(options);
+  AV_OK(store->open());
+  AV_RESULT(store->load());
+  // Nothing can be written to the temporary name of the snapshot.
+  std::filesystem::create_directory(scratch.file("state.avs.tmp"));
+  const av::VirtualizationState state = sample_state();
+  AV_PHASE("VERIFY");
+  AV_OK(store->apply(state, tenant_and_virtual()));
+  auto loaded = store->load();
+  AV_RESULT(loaded);
+  AV_EQUAL(loaded->tenants.size(), static_cast<std::size_t>(1));
+  std::filesystem::remove(scratch.file("state.avs.tmp"));
+  AV_OK(store->apply(state, tenant_and_virtual()));
+  AV_REQUIRE(store->compactions() >= 1);
+}
+
+AV_TEST(persistence, the_journal_is_read_with_the_bounds_of_the_snapshot) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("bounds");
+  auto store = av::make_file_store(store_in(scratch));
+  AV_OK(store->open());
+  av::VirtualizationState state = sample_state();
+  AV_REQUIRE(!state.virtuals.empty());
+  std::vector<av::LeaseId>& leases = state.virtuals.begin()->second.leases;
+  for (std::uint64_t id = 1; id <= 70000; ++id) leases.push_back(av::LeaseId::from_value(id));
+  AV_PHASE("VERIFY");
+  AV_OK(store->compact(state));
+  AV_RESULT(store->load());
+  AV_OK(store->apply(state, tenant_and_virtual()));
+  auto loaded = store->load();
+  AV_RESULT(loaded);
+  AV_EQUAL(loaded->virtuals.begin()->second.leases.size(), leases.size());
+}
+
+AV_TEST(persistence, a_record_that_cannot_be_read_back_is_not_written) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("readback");
+  auto store = av::make_file_store(store_in(scratch));
+  AV_OK(store->open());
+  av::VirtualizationState state = sample_state();
+  AV_OK(store->compact(state));
+  const std::uint64_t fingerprint = av::state_fingerprint(state);
+  AV_PHASE("VERIFY");
+  state.tenants.begin()->second.fence_reason.assign(70000, 'x');
+  AV_CODE(store->apply(state, tenant_and_virtual()), StatusCode::SerializationFailure);
+  auto loaded = store->load();
+  AV_RESULT(loaded);
+  AV_EQUAL(av::state_fingerprint(loaded.value()), fingerprint);
+}
+
+AV_TEST(persistence, a_journal_older_than_the_snapshot_repeats_no_audit_entry) {
+  AV_PHASE("SETUP");
+  avtest::ScratchDirectory scratch("older");
+  auto store = av::make_file_store(store_in(scratch));
+  AV_OK(store->open());
+  av::VirtualizationState state = sample_state();
+  AV_OK(store->compact(state));
+  av::ChangeSet changes = tenant_and_virtual();
+  av::AuditEntry entry;
+  entry.id = av::DecisionId::from_value(40);
+  entry.operation = "x";
+  av::Decision decision;
+  decision.id = av::DecisionId::from_value(39);
+  decision.operation = "x";
+  changes.audit.push_back(entry);
+  changes.decisions.push_back(decision);
+  state.audit.push_back(entry);
+  state.decisions.push_back(decision);
+  AV_OK(store->apply(state, changes));
+  // A crash between the new snapshot and the emptied journal leaves both.
+  const std::vector<char> journal = read_all(scratch.file("state.avj"));
+  AV_OK(store->compact(state));
+  write_all(scratch.file("state.avj"), journal);
+  AV_PHASE("VERIFY");
+  auto loaded = store->load();
+  AV_RESULT(loaded);
+  AV_EQUAL(loaded->audit.size(), state.audit.size());
+  AV_EQUAL(av::state_fingerprint(loaded.value()), av::state_fingerprint(state));
+}
+
+AV_TEST(codec, a_field_has_the_shape_of_its_type) {
+  AV_PHASE("VERIFY");
+  auto refused = [](av::FieldType type, const std::vector<Byte>& payload) {
+    const std::vector<Byte> encoded = one_field(type, payload);
+    return !av::FieldReader::create(av::ByteSpan{encoded.data(), encoded.size()}).ok();
+  };
+  std::vector<Byte> endless;
+  av::put_u32(endless, 0xFFFFFFFFu);
+  std::vector<Byte> longer;
+  av::put_u32(longer, 1);
+  longer.resize(9);
+  AV_REQUIRE(refused(av::FieldType::U64, std::vector<Byte>(3)));
+  AV_REQUIRE(refused(av::FieldType::I64, std::vector<Byte>(9)));
+  AV_REQUIRE(refused(av::FieldType::Bool, {}));
+  AV_REQUIRE(refused(av::FieldType::Bool, {static_cast<Byte>(2)}));
+  for (av::FieldType type : {av::FieldType::Str, av::FieldType::Bytes, av::FieldType::ListU64, av::FieldType::ListStr,
+                             av::FieldType::ListNested}) {
+    AV_REQUIRE(refused(type, {}));
+    AV_REQUIRE(refused(type, endless));
+  }
+  AV_REQUIRE(refused(av::FieldType::Str, longer));
+  AV_REQUIRE(refused(av::FieldType::ListNested, longer));
+}
+
+AV_TEST(codec, a_chunk_may_end_one_large_frame_and_begin_the_next) {
+  AV_PHASE("SETUP");
+  const std::vector<Byte> payload(1000, static_cast<Byte>(7));
+  av::FrameHeader header;
+  header.type = static_cast<std::uint16_t>(av::MessageType::Query);
+  const std::vector<Byte> frame = av::encode_frame(header, av::ByteSpan{payload.data(), payload.size()});
+  std::vector<Byte> chunk = frame;
+  chunk.insert(chunk.end(), frame.begin(), frame.begin() + 500);
+  AV_PHASE("VERIFY");
+  av::FrameStream stream(1024);
+  std::vector<av::FrameStream::Frame> frames;
+  AV_OK(stream.feed(av::ByteSpan{chunk.data(), chunk.size()}, frames));
+  AV_EQUAL(frames.size(), static_cast<std::size_t>(1));
+  AV_OK(stream.feed(av::ByteSpan{frame.data() + 500, frame.size() - 500}, frames));
+  AV_EQUAL(frames.size(), static_cast<std::size_t>(2));
+}
+
+AV_TEST(contract, the_strictest_of_repeated_isolation_requirements_stays) {
+  AV_PHASE("VERIFY");
+  av::ResourceContract contract = avtest::permissive_contract();
+  contract.required_isolation = {{av::IsolationDimension::Memory, av::IsolationState::Shared},
+                                 {av::IsolationDimension::Memory, av::IsolationState::Isolated}};
+  contract.normalize();
+  AV_EQUAL(contract.required_isolation.size(), static_cast<std::size_t>(1));
+  AV_REQUIRE(contract.required_isolation.front().minimum == av::IsolationState::Isolated);
 }

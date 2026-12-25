@@ -1390,12 +1390,8 @@ Status validate_state(const VirtualizationState& state) {
     }
   }
 
-  if (state.virtuals.size() > state.policy.max_virtual_accelerators) {
-    return Status(StatusCode::CorruptState, "stored virtual accelerator count exceeds the policy maximum");
-  }
-  if (state.tenants.size() > state.policy.max_tenants) {
-    return Status(StatusCode::CorruptState, "stored tenant count exceeds the policy maximum");
-  }
+  // The policy maxima bound what may still be created. A policy lowered below
+  // the present count is legal, so exceeding them is not corruption.
   return Status{};
 }
 

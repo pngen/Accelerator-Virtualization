@@ -38,6 +38,8 @@ target_include_directories(av_core
 av_apply_warnings(av_core)
 target_compile_definitions(av_core PUBLIC AV_VERSION_STRING="${PROJECT_VERSION}")
 
+find_package(Threads REQUIRED)
+target_link_libraries(av_core PUBLIC Threads::Threads)
 if(WIN32)
   target_compile_definitions(av_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
   target_link_libraries(av_core PUBLIC ws2_32)

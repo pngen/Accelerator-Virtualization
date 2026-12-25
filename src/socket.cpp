@@ -3,6 +3,7 @@
 #include "av/socket.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 #include "av/hash.hpp"
@@ -31,6 +32,23 @@ using NativeSocket = int;
 constexpr NativeSocket kInvalidSocket = -1;
 constexpr int kShutdownBoth = SHUT_RDWR;
 #endif
+
+// A peer that went away is an error to report, never a signal that ends the
+// process.
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+// A signal that arrives during a blocking call is no failure of the call.
+bool interrupted() {
+#ifdef _WIN32
+  return false;
+#else
+  return errno == EINTR;
+#endif
+}
 
 std::once_flag g_network_once;
 Status g_network_status{};
@@ -186,8 +204,9 @@ Status Socket::send_all(ByteSpan data) {
   std::size_t offset = 0;
   while (offset < data.size()) {
     const int chunk = static_cast<int>(std::min<std::size_t>(data.size() - offset, 1u << 20));
-    const int written = ::send(static_cast<NativeSocket>(handle_),
-                               reinterpret_cast<const char*>(data.data() + offset), chunk, 0);
+    const auto written = ::send(static_cast<NativeSocket>(handle_),
+                                reinterpret_cast<const char*>(data.data() + offset), chunk, kSendFlags);
+    if (written < 0 && interrupted()) continue;
     if (written <= 0) return last_socket_error("send");
     offset += static_cast<std::size_t>(written);
     sent_ += static_cast<std::size_t>(written);
@@ -199,8 +218,10 @@ Result<std::size_t> Socket::recv_some(MutableByteSpan buffer) {
   if (!valid()) return Status(StatusCode::ConnectionLost, "socket is not open");
   if (buffer.empty()) return std::size_t{0};
   const int chunk = static_cast<int>(std::min<std::size_t>(buffer.size(), 1u << 20));
-  const int received =
-      ::recv(static_cast<NativeSocket>(handle_), reinterpret_cast<char*>(buffer.data()), chunk, 0);
+  auto received = ::recv(static_cast<NativeSocket>(handle_), reinterpret_cast<char*>(buffer.data()), chunk, 0);
+  while (received < 0 && interrupted()) {
+    received = ::recv(static_cast<NativeSocket>(handle_), reinterpret_cast<char*>(buffer.data()), chunk, 0);
+  }
   if (received < 0) return last_socket_error("recv");
   const std::size_t count = static_cast<std::size_t>(received);
   received_ += count;
@@ -233,17 +254,16 @@ Listener::Listener() noexcept : handle_(static_cast<std::uintptr_t>(kInvalidSock
 
 Listener::~Listener() { close(); }
 
-Listener::Listener(Listener&& other) noexcept : handle_(other.handle_), port_(other.port_) {
-  other.handle_ = static_cast<std::uintptr_t>(kInvalidSocket);
+Listener::Listener(Listener&& other) noexcept
+    : handle_(other.handle_.exchange(static_cast<std::uintptr_t>(kInvalidSocket))), port_(other.port_) {
   other.port_ = 0;
 }
 
 Listener& Listener::operator=(Listener&& other) noexcept {
   if (this != &other) {
     close();
-    handle_ = other.handle_;
+    handle_.store(other.handle_.exchange(static_cast<std::uintptr_t>(kInvalidSocket)));
     port_ = other.port_;
-    other.handle_ = static_cast<std::uintptr_t>(kInvalidSocket);
     other.port_ = 0;
   }
   return *this;
@@ -252,14 +272,16 @@ Listener& Listener::operator=(Listener&& other) noexcept {
 bool Listener::valid() const noexcept { return handle_ != static_cast<std::uintptr_t>(kInvalidSocket); }
 
 void Listener::close() noexcept {
-  if (!valid()) return;
-  const NativeSocket native = static_cast<NativeSocket>(handle_);
+  const NativeSocket native =
+      static_cast<NativeSocket>(handle_.exchange(static_cast<std::uintptr_t>(kInvalidSocket)));
+  if (native == kInvalidSocket) return;
 #ifdef _WIN32
   ::closesocket(native);
 #else
+  // Closing alone does not wake a thread that is blocked in accept().
+  ::shutdown(native, SHUT_RDWR);
   ::close(native);
 #endif
-  handle_ = static_cast<std::uintptr_t>(kInvalidSocket);
 }
 
 Result<Listener> Listener::bind(std::string_view host, std::uint16_t port, int backlog) {
@@ -347,8 +369,11 @@ Result<Socket> Listener::accept() {
   if (!valid()) return Status(StatusCode::ConnectionLost, "listener is not open");
   sockaddr_storage address{};
   socklen_t length = sizeof(address);
-  const NativeSocket native =
-      ::accept(static_cast<NativeSocket>(handle_), reinterpret_cast<sockaddr*>(&address), &length);
+  NativeSocket native = kInvalidSocket;
+  do {
+    length = sizeof(address);
+    native = ::accept(static_cast<NativeSocket>(handle_.load()), reinterpret_cast<sockaddr*>(&address), &length);
+  } while (native == kInvalidSocket && interrupted());
   if (native == kInvalidSocket) return last_socket_error("accept");
   Socket socket = Socket::adopt(static_cast<std::uintptr_t>(native), describe_peer(address));
   const Status configured = socket.set_nodelay(true);
@@ -371,7 +396,7 @@ FrameChannel::~FrameChannel() {
 
 FrameChannel::FrameChannel(FrameChannel&& other) noexcept
     : socket_(std::move(other.socket_)),
-      stream_(other.stream_.max_payload()),
+      stream_(std::move(other.stream_)),
       pending_(std::move(other.pending_)),
       open_(other.open_.load()),
       frames_sent_(other.frames_sent_),
@@ -384,8 +409,7 @@ FrameChannel::FrameChannel(FrameChannel&& other) noexcept
 FrameChannel& FrameChannel::operator=(FrameChannel&& other) noexcept {
   if (this != &other) {
     socket_ = std::move(other.socket_);
-    stream_.reset();
-    stream_.set_max_payload(other.stream_.max_payload());
+    stream_ = std::move(other.stream_);
     pending_ = std::move(other.pending_);
     open_.store(other.open_.load());
     frames_sent_ = other.frames_sent_;
@@ -399,6 +423,13 @@ FrameChannel& FrameChannel::operator=(FrameChannel&& other) noexcept {
 
 Status FrameChannel::send(std::uint16_t type, RequestId request, ByteSpan payload, std::uint32_t flags) {
   if (!open_.load()) return Status(StatusCode::ConnectionLost, "channel is closed");
+  // The peer drops the connection at a frame above its bound. Refusing the
+  // frame here keeps the channel usable for an answer that fits.
+  if (payload.size() > kDefaultMaxFramePayload) {
+    return Status(StatusCode::FrameTooLarge, "a message of " + std::to_string(payload.size()) +
+                                                 " byte(s) exceeds the frame limit of " +
+                                                 std::to_string(kDefaultMaxFramePayload));
+  }
   FrameHeader header;
   header.magic = kFrameMagic;
   header.version = protocol_version();

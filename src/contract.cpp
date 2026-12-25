@@ -25,7 +25,11 @@ void ResourceContract::normalize() {
   sort_unique(allowed_migration_classes);
   std::sort(required_isolation.begin(), required_isolation.end(),
             [](const IsolationRequirement& a, const IsolationRequirement& b) {
-              return static_cast<std::uint8_t>(a.dimension) < static_cast<std::uint8_t>(b.dimension);
+              if (a.dimension != b.dimension) {
+                return static_cast<std::uint8_t>(a.dimension) < static_cast<std::uint8_t>(b.dimension);
+              }
+              // The strictest minimum comes first and is the one kept below.
+              return static_cast<std::uint8_t>(a.minimum) > static_cast<std::uint8_t>(b.minimum);
             });
   required_isolation.erase(std::unique(required_isolation.begin(), required_isolation.end(),
                                        [](const IsolationRequirement& a, const IsolationRequirement& b) {

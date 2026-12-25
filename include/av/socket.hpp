@@ -64,10 +64,12 @@ class Listener {
   std::uint16_t port() const noexcept { return port_; }
   bool valid() const noexcept;
   void close() noexcept;
-  std::uintptr_t native() const noexcept { return handle_; }
+  std::uintptr_t native() const noexcept { return handle_.load(); }
 
  private:
-  std::uintptr_t handle_;
+  // One thread may close the listener while another one accepts on it; the
+  // exchange in close() makes sure that only one of them closes the socket.
+  std::atomic<std::uintptr_t> handle_;
   std::uint16_t port_{0};
 };
 

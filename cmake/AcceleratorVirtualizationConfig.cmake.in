@@ -8,6 +8,8 @@ set(AcceleratorVirtualization_VERSION_MAJOR "@PROJECT_VERSION_MAJOR@")
 set(AcceleratorVirtualization_VERSION_MINOR "@PROJECT_VERSION_MINOR@")
 set(AcceleratorVirtualization_VERSION_PATCH "@PROJECT_VERSION_PATCH@")
 
+find_dependency(Threads)
+
 # The optional CUDA adapter target links the CUDA runtime, so the consumer
 # needs the toolkit found before the exported targets are included.
 if(@AV_CUDA_INSTALLED@)

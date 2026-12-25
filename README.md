@@ -268,8 +268,9 @@ rewrites the snapshot atomically and truncates the journal only once the journal
 snapshot it would replace, which keeps write amplification proportional to state size rather than
 quadratic in the record count.
 
-An incomplete trailing journal record is a torn write. The default policy refuses to start
-(`truncated_state`); `--torn-tail discard` discards exactly the incomplete record instead.
+The records of one mutation form one group in the journal, so recovery applies all of them or none. An
+incomplete trailing record or group is a torn write. The default policy refuses to start
+(`truncated_state`); `--torn-tail discard` discards exactly the incomplete record or group instead.
 
 Process-local lease authority is never restored.
 

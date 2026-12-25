@@ -2,7 +2,9 @@
 // Copyright 2026 Summon Software Labs. Apache License 2.0.
 #pragma once
 
+#include <charconv>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +17,27 @@
 
 namespace av {
 namespace app {
+
+// Program arguments are numbers only when the whole text is one. Anything else
+// is refused instead of being read as zero or as its first digits.
+inline std::optional<std::uint64_t> parse_number(std::string_view text,
+                                                 std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max()) {
+  std::uint64_t value = 0;
+  const char* end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value, 10);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end || value > maximum) return std::nullopt;
+  return value;
+}
+
+inline bool parse_endpoint(const std::string& endpoint, std::string& host, std::uint16_t& port) {
+  const std::size_t colon = endpoint.rfind(':');
+  if (colon == std::string::npos || colon == 0) return false;
+  const auto number = parse_number(std::string_view(endpoint).substr(colon + 1), 65535);
+  if (!number.has_value() || *number == 0) return false;
+  host = endpoint.substr(0, colon);
+  port = static_cast<std::uint16_t>(*number);
+  return true;
+}
 
 inline std::optional<std::uint64_t> opt_u64(const FieldReader& reader, std::uint16_t key) {
   return reader.u64(key);
@@ -104,6 +127,18 @@ struct Response {
   }
   static Response failure(const Status& status) { return failure(status.code(), status.detail()); }
 };
+
+// Answers a request. An answer the peer could not receive is replaced by the
+// reason, so a large one costs the request and not the connection.
+inline Status send_response(FrameChannel& channel, MessageType request_type, RequestId request,
+                            const Response& response) {
+  const auto type = static_cast<std::uint16_t>(response_for(request_type));
+  const Status sent = channel.send(type, request, ByteSpan{response.payload.data(), response.payload.size()},
+                                   response.flags | kFlagResponse);
+  if (sent.code() != StatusCode::FrameTooLarge) return sent;
+  const std::vector<Byte> refusal = encode_error_payload(sent.code(), "the answer cannot be sent: " + sent.detail());
+  return channel.send(type, request, ByteSpan{refusal.data(), refusal.size()}, kFlagError | kFlagResponse);
+}
 
 inline Response blob_response(const FieldWriter& fields) { return Response::ok(fields.take()); }
 

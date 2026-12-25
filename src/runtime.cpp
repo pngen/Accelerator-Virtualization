@@ -9,6 +9,7 @@
 // caller's authority, mutates durable state, persists it, and only then
 // reports success.
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -25,6 +26,15 @@ namespace {
 
 constexpr std::size_t kMaxListedVirtuals = 1u << 22;
 constexpr std::size_t kMaxPhysicalDevices = 4096;
+// Text supplied by a caller ends up in several records, some of which put
+// their own words in front of it. The bound keeps all of them far below the
+// string bound they are read back with.
+constexpr std::size_t kMaxSuppliedText = 4096;
+
+std::string bounded_text(std::string text) {
+  if (text.size() > kMaxSuppliedText) text.resize(kMaxSuppliedText);
+  return text;
+}
 
 void append_kv(std::string& out, std::string_view key, std::string_view value) {
   out.append(key);
@@ -133,8 +143,8 @@ std::string IsolationExplanation::canonical() const {
   append_kv(out, "mechanism", mechanism);
   append_kv(out, "multiplexing", multiplexing_name(multiplexing));
   append_kv(out, "satisfies_policy", satisfies_policy);
-  auto emit = [&out](std::string_view label, const std::vector<IsolationClaim>& claims) {
-    for (const IsolationClaim& claim : claims) {
+  auto emit = [&out](std::string_view label, const std::vector<IsolationClaim>& listed) {
+    for (const IsolationClaim& claim : listed) {
       out.append(label);
       out.push_back(' ');
       out.append(isolation_dimension_name(claim.dimension));
@@ -846,7 +856,6 @@ CapabilityProjection build_projection(const ProjectionInput& input) {
   const bool migration_ok = contract.migration_allowed && policy.migration_allowed;
   set_capability(surface, CapabilityKey::MigrationSupport,
                  migration_ok ? CapabilityVerdict::Supported : CapabilityVerdict::Unsupported, 0, {}, "policy");
-  if (!migration_ok) projection.unknown.push_back(CapabilityKey::MigrationSupport);
 
   if (input.backing != nullptr) {
     set_capability(surface, CapabilityKey::MemoryTotalBytes, CapabilityVerdict::Supported,
@@ -887,17 +896,20 @@ CapabilityProjection build_projection(const ProjectionInput& input) {
         set_capability(surface, entry.key, CapabilityVerdict::Unknown, 0, entry.text, entry.provenance);
         continue;
       }
-      set_capability(surface, entry.key, entry.verdict, entry.value, entry.text, entry.provenance);
-    }
-    for (CapabilityKey key : policy.forbidden_capabilities) {
-      if (surface.find(key) != nullptr) {
-        CapabilitySurface rebuilt;
-        for (const CapabilityEntry& entry : surface.entries()) {
-          if (entry.key != key) rebuilt.set(entry);
+      // What the contract or the policy denies is not granted by a mechanism
+      // that supports it, and a contract limit is lowered by a weaker backing
+      // but never raised by a stronger one.
+      if (entry.key == CapabilityKey::MigrationSupport && !migration_ok) continue;
+      const CapabilityEntry* own = surface.find(entry.key);
+      if (own != nullptr && own->verdict == CapabilityVerdict::Constrained &&
+          entry.verdict != CapabilityVerdict::Unsupported) {
+        if (entry.value != 0 && entry.value < own->value) {
+          set_capability(surface, entry.key, CapabilityVerdict::Constrained, entry.value, entry.text,
+                         entry.provenance);
         }
-        surface = rebuilt;
-        projection.hidden.push_back(key);
+        continue;
       }
+      set_capability(surface, entry.key, entry.verdict, entry.value, entry.text, entry.provenance);
     }
   } else {
     set_capability(surface, CapabilityKey::MemoryTotalBytes, CapabilityVerdict::Unknown, 0, {}, "no-backing");
@@ -912,15 +924,59 @@ CapabilityProjection build_projection(const ProjectionInput& input) {
                  policy.transparency == BackingTransparency::Opaque ? CapabilityVerdict::Unsupported
                                                                     : CapabilityVerdict::Supported,
                  0, std::string(transparency_name(policy.transparency)), "virtualization-policy");
+  // Withholding comes last, so it covers every statement made above, whether
+  // or not a backing is assigned.
+  for (CapabilityKey key : policy.forbidden_capabilities) {
+    if (surface.find(key) == nullptr) continue;
+    CapabilitySurface rebuilt;
+    for (const CapabilityEntry& entry : surface.entries()) {
+      if (entry.key != key) rebuilt.set(entry);
+    }
+    surface = rebuilt;
+    projection.hidden.push_back(key);
+  }
   projection.seal();
   return projection;
 }
+
+// The isolation requirements of the contract and of the policy together, one
+// per dimension. Where both name a dimension the stricter minimum applies.
+std::vector<IsolationRequirement> combined_isolation(const ResourceContract& contract,
+                                                     const VirtualizationPolicy& policy) {
+  std::vector<IsolationRequirement> requirements = contract.required_isolation;
+  requirements.insert(requirements.end(), policy.required_isolation.begin(), policy.required_isolation.end());
+  std::sort(requirements.begin(), requirements.end(),
+            [](const IsolationRequirement& a, const IsolationRequirement& b) {
+              if (a.dimension != b.dimension) {
+                return static_cast<std::uint8_t>(a.dimension) < static_cast<std::uint8_t>(b.dimension);
+              }
+              return static_cast<std::uint8_t>(a.minimum) > static_cast<std::uint8_t>(b.minimum);
+            });
+  requirements.erase(std::unique(requirements.begin(), requirements.end(),
+                                 [](const IsolationRequirement& a, const IsolationRequirement& b) {
+                                   return a.dimension == b.dimension;
+                                 }),
+                     requirements.end());
+  return requirements;
+}
+
+// Evidence is current when no restart, loss or disconnect invalidated it and
+// it is not older than the policy allows.
+bool evidence_is_current(const BackingRecord& backing, const VirtualizationPolicy& policy, UnixMicros now) {
+  if (!backing.evidence_fresh) return false;
+  if (policy.evidence_max_age_micros == 0 || now <= backing.evidence_at) return true;
+  return static_cast<std::uint64_t>(now - backing.evidence_at) <= policy.evidence_max_age_micros;
+}
+
+// Compatibility covers what the policy and the contract demand of a mechanism;
+// Usability adds that the backing can be used right now.
+enum class BackingCheck { Compatibility, Usability };
 
 // Validates a backing against the policy, the contract and the isolation
 // requirements. Returns the truthful reason a candidate backing is refused.
 Status validate_backing_for(const BackingRecord& backing, const PhysicalDeviceRecord* physical,
                             const VirtualAcceleratorRecord& record, const VirtualizationPolicy& policy,
-                            const VirtualizationState& state) {
+                            const VirtualizationState& state, UnixMicros now, BackingCheck check) {
   if (!policy.permits_backing_class(backing.klass)) {
     return Status(StatusCode::BackingClassNotAllowed,
                   std::string("policy does not allow backing class ") + std::string(backing_class_name(backing.klass)));
@@ -951,7 +1007,7 @@ Status validate_backing_for(const BackingRecord& backing, const PhysicalDeviceRe
     return Status(StatusCode::ContractViolation,
                   "resource contract requires exclusivity but the backing is a shared mechanism");
   }
-  if (!backing.available) {
+  if (check == BackingCheck::Usability && !backing.available) {
     return Status(StatusCode::BackingUnavailable, "backing " + backing.id.str() + " is not currently available");
   }
   if (backing.exclusive && backing.assigned_to.valid() && backing.assigned_to != record.id) {
@@ -963,27 +1019,17 @@ Status validate_backing_for(const BackingRecord& backing, const PhysicalDeviceRe
     return Status(StatusCode::PolicyViolation,
                   "policy requires exclusive tenancy but the backing is a shared mechanism");
   }
-  if (physical != nullptr && !physical->present) {
+  if (check == BackingCheck::Usability && physical != nullptr && !physical->present) {
     return Status(StatusCode::BackingUnavailable, "physical device " + physical->id.str() +
                                                        " is not present according to the latest evidence");
   }
-  if (!backing.evidence_fresh) {
+  if (check == BackingCheck::Usability && !evidence_is_current(backing, policy, now)) {
     return Status(StatusCode::BackingUnavailable,
                   "backing evidence for " + backing.id.str() +
                       " is stale; the backing must be revalidated before it can be assigned");
   }
 
-  std::vector<IsolationRequirement> requirements = record.contract.required_isolation;
-  requirements.insert(requirements.end(), policy.required_isolation.begin(), policy.required_isolation.end());
-  std::sort(requirements.begin(), requirements.end(),
-            [](const IsolationRequirement& a, const IsolationRequirement& b) {
-              return static_cast<std::uint8_t>(a.dimension) < static_cast<std::uint8_t>(b.dimension);
-            });
-  requirements.erase(std::unique(requirements.begin(), requirements.end(),
-                                 [](const IsolationRequirement& a, const IsolationRequirement& b) {
-                                   return a.dimension == b.dimension;
-                                 }),
-                     requirements.end());
+  const std::vector<IsolationRequirement> requirements = combined_isolation(record.contract, policy);
 
   for (const IsolationRequirement& requirement : requirements) {
     const IsolationState have = backing.isolation.state_of(requirement.dimension);
@@ -1010,10 +1056,13 @@ Status validate_backing_for(const BackingRecord& backing, const PhysicalDeviceRe
       if (assignment.virtual_id == record.id) continue;
       const auto other = state.virtuals.find(assignment.virtual_id);
       if (other == state.virtuals.end()) continue;
-      committed += other->second.contract.memory_ceiling_bytes;
+      const std::uint64_t ceiling = other->second.contract.memory_ceiling_bytes;
+      committed = ceiling > std::numeric_limits<std::uint64_t>::max() - committed
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : committed + ceiling;
     }
     if (record.contract.memory_ceiling_bytes > backing.capacity_bytes ||
-        committed + record.contract.memory_ceiling_bytes > backing.capacity_bytes) {
+        committed > backing.capacity_bytes - record.contract.memory_ceiling_bytes) {
       return Status(StatusCode::OversubscriptionDenied,
                     "committed virtual memory ceilings would exceed the physical capacity of backing " +
                         backing.id.str() + " and oversubscription is not enabled by policy or contract");
@@ -1171,11 +1220,8 @@ struct VirtualizationRuntime::Impl {
   // than reporting authority that a restart could not recover.
   Status commit() {
     for (const AuditEntry& entry : changes.audit) state.audit.push_back(entry);
-    while (state.audit.size() > AuditLog::kCapacity) state.audit.erase(state.audit.begin());
     for (const Decision& decision : changes.decisions) state.decisions.push_back(decision);
-    while (state.decisions.size() > kDecisionCapacity) state.decisions.erase(state.decisions.begin());
     for (const RequestOutcomeRecord& record : changes.requests) state.requests.push_back(record);
-    while (state.requests.size() > kRequestWindowCapacity) state.requests.erase(state.requests.begin());
 
     Status status{};
     if (options.persist && store != nullptr) {
@@ -1183,14 +1229,30 @@ struct VirtualizationRuntime::Impl {
       if (!change_set.empty()) status = store->apply(state, change_set);
     }
     if (!status.ok()) {
-      store_failed = true;
-      store_failure = status;
+      // A record that could not be read back is refused before anything is
+      // written, so the store is as good as before; every other failure leaves
+      // it in doubt.
+      if (status.code() != StatusCode::SerializationFailure) {
+        store_failed = true;
+        store_failure = status;
+      }
       rollback();
       return Status(status.code(), std::string("durable persistence failed: ") + status.to_string());
     }
+    // The bounded tails lose their oldest entries only now: a rollback cannot
+    // bring back what was already dropped.
+    trim_front(state.audit, AuditLog::kCapacity);
+    trim_front(state.decisions, kDecisionCapacity);
+    trim_front(state.requests, kRequestWindowCapacity);
     changes.clear();
     undo = UndoLog{};
     return Status{};
+  }
+
+  template <class T>
+  static void trim_front(std::vector<T>& values, std::size_t capacity) {
+    if (values.size() <= capacity) return;
+    values.erase(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(values.size() - capacity));
   }
 
   void record(const OpContext& context, StatusCode outcome, const std::string& reason, AuditKind kind) {
@@ -1291,7 +1353,9 @@ struct VirtualizationRuntime::Impl {
   Status finalize(const OpContext& context, Status status, AuditKind kind) {
     if (!status.ok()) account_refusal(status.code());
     record(context, status.code(), status.detail(), kind);
-    if (context.request.valid()) {
+    // A refused replay is not a new outcome: recording it would let replays
+    // push the outcomes they repeat out of the window.
+    if (context.request.valid() && status.code() != StatusCode::DuplicateRequest) {
       changes.requests.push_back(RequestOutcomeRecord{context.request, context.session, context.operation,
                                                       status.code(), clock->now_micros()});
     }
@@ -1301,6 +1365,7 @@ struct VirtualizationRuntime::Impl {
   }
 
   Status guard_store() {
+    if (!running) return Status(StatusCode::Shutdown, "the coordinator is not running");
     if (store_failed) {
       return Status(StatusCode::IoFailure,
                     std::string("durable store is unavailable; the coordinator refuses further mutations: ") +
@@ -1443,6 +1508,212 @@ struct VirtualizationRuntime::Impl {
     return live;
   }
 
+  UnixMicros lease_expiry(UnixMicros now) const {
+    const std::uint64_t duration = state.policy.max_lease_duration_micros;
+    if (duration == 0) return 0;
+    constexpr UnixMicros kLatest = std::numeric_limits<UnixMicros>::max();
+    const UnixMicros from = std::max<UnixMicros>(now, 0);
+    return duration > static_cast<std::uint64_t>(kLatest - from) ? kLatest
+                                                                 : from + static_cast<UnixMicros>(duration);
+  }
+
+  // A lease granted for a limited time ends when that time is over, whether or
+  // not anybody releases it, and stops counting as an attachment.
+  void expire_leases(VirtualAcceleratorRecord& record) {
+    const UnixMicros now = clock->now_micros();
+    std::uint32_t expired = 0;
+    for (LeaseId lease_id : record.leases) {
+      auto lease = state.leases.find(lease_id);
+      if (lease == state.leases.end() || !lease_state_is_live(lease->second.state)) continue;
+      if (lease->second.expires_at == 0 || now < lease->second.expires_at) continue;
+      touch_lease(lease_id);
+      lease->second.state = LeaseState::Expired;
+      lease->second.revoked_at = now;
+      lease->second.reason = "the lease duration ended";
+      ++expired;
+    }
+    if (expired == 0) return;
+    touch_virtual(record.id);
+    record.active_attachments = record.active_attachments >= expired ? record.active_attachments - expired : 0;
+    record.updated_at = now;
+    const auto tenant = state.tenants.find(record.owner);
+    if (tenant != state.tenants.end()) {
+      touch_tenant(tenant->first);
+      tenant->second.active_attachments =
+          tenant->second.active_attachments >= expired ? tenant->second.active_attachments - expired : 0;
+      tenant->second.updated_at = now;
+    }
+    state.accounting.leases_fenced += expired;
+    state.accounting.attachments_active =
+        state.accounting.attachments_active >= expired ? state.accounting.attachments_active - expired : 0;
+    touch_header();
+    if (record.active_attachments == 0 && lifecycle_allows_leases(record.state)) {
+      const Status released = transition(record, VirtualLifecycleState::Provisioned, "the last attachment expired");
+      (void)released;
+    }
+  }
+
+  // Settles every lease of the presented virtual accelerator whose time is
+  // over, and refuses the presented lease if it is one of them. Every path that
+  // uses attachment authority passes here before it reads the record.
+  Status settle_expiry(const Authority& auth) {
+    if (!auth.virtual_id.has_value()) return Status{};
+    const auto record = state.virtuals.find(*auth.virtual_id);
+    if (record == state.virtuals.end()) return Status{};
+    expire_leases(record->second);
+    if (!auth.lease.has_value()) return Status{};
+    const auto lease = state.leases.find(*auth.lease);
+    if (lease != state.leases.end() && lease->second.virtual_id == record->first &&
+        lease->second.state == LeaseState::Expired) {
+      return Status(StatusCode::LeaseExpired, "lease " + lease->first.str() + " expired: " + lease->second.reason);
+    }
+    return Status{};
+  }
+
+  // Settled records stay inspectable, but they never use up a policy bound for
+  // good: when the bound is reached the oldest settled ones make room.
+  // Identities only grow, so map order is age order.
+  template <class MapT, class TouchFn, class SettledFn>
+  static bool make_room(MapT& map, std::size_t limit, TouchFn touch, SettledFn settled) {
+    for (auto it = map.begin(); map.size() >= limit && it != map.end();) {
+      if (!settled(it->second)) {
+        ++it;
+        continue;
+      }
+      touch(it->first);
+      it = map.erase(it);
+    }
+    return map.size() < limit;
+  }
+
+  bool make_room_for_lease() {
+    return make_room(
+        state.leases, state.policy.max_leases, [this](LeaseId id) { touch_lease(id); },
+        [](const LeaseRecord& lease) { return !lease_state_is_live(lease.state); });
+  }
+  bool make_room_for_assignment() {
+    return make_room(
+        state.assignments, state.policy.max_assignments, [this](BackingAssignmentId id) { touch_assignment(id); },
+        [](const BackingAssignment& assignment) {
+          return !assignment.authoritative &&
+                 (assignment.state == AssignmentState::Revoked || assignment.state == AssignmentState::Superseded ||
+                  assignment.state == AssignmentState::Failed);
+        });
+  }
+  bool make_room_for_migration() {
+    return make_room(
+        state.migrations, state.policy.max_migrations, [this](MigrationId id) { touch_migration(id); },
+        [](const MigrationRecord& migration) { return migration_state_is_terminal(migration.state); });
+  }
+  bool make_room_for_evidence() {
+    return make_room(
+        state.evidence, state.policy.max_evidence_records, [this](EvidenceId id) { touch_evidence(id); },
+        [this](const EvidenceRecord& evidence) {
+          const auto physical = state.physical.find(evidence.physical);
+          if (physical == state.physical.end()) return true;
+          if (physical->second.evidence == evidence.id) return false;
+          for (BackingId id : physical->second.backings) {
+            const auto backing = state.backings.find(id);
+            if (backing != state.backings.end() && backing->second.evidence == evidence.id) return false;
+          }
+          return true;
+        });
+  }
+
+  // ---- bindings ----------------------------------------------------------
+  bool holds_binding(const VirtualAcceleratorRecord& record) const {
+    const auto assignment = state.assignments.find(record.assignment);
+    return assignment != state.assignments.end() && assignment->second.authoritative;
+  }
+
+  // Every virtual accelerator bound to a backing. A shared mechanism is held by
+  // several at once, while the backing record names only one of them.
+  std::vector<VirtualAcceleratorId> holders_of(BackingId backing) const {
+    std::vector<VirtualAcceleratorId> out;
+    for (const auto& entry : state.assignments) {
+      if (entry.second.authoritative && entry.second.backing == backing) out.push_back(entry.second.virtual_id);
+    }
+    return out;
+  }
+
+  // Takes a virtual accelerator out of the holder fields of its backing. They
+  // are left alone when they name somebody else, and pass to a remaining holder
+  // of a shared mechanism.
+  void release_holder(const VirtualAcceleratorRecord& record) {
+    const auto backing = state.backings.find(record.backing);
+    if (backing == state.backings.end() || backing->second.assigned_to != record.id) return;
+    touch_backing(backing->first);
+    backing->second.assigned_to = VirtualAcceleratorId{};
+    backing->second.active_assignment = BackingAssignmentId{};
+    if (backing->second.exclusive) return;
+    for (const auto& entry : state.assignments) {
+      const BackingAssignment& other = entry.second;
+      if (!other.authoritative || other.backing != backing->first || other.virtual_id == record.id) continue;
+      backing->second.assigned_to = other.virtual_id;
+      backing->second.active_assignment = other.id;
+      backing->second.assigned_generation = other.backing_generation;
+    }
+  }
+
+  // Ends the binding of a virtual accelerator: the assignment is revoked, the
+  // backing forgets this holder, and the record stops naming a backing it no
+  // longer holds.
+  void drop_binding(VirtualAcceleratorRecord& record, const std::string& reason, UnixMicros now) {
+    touch_virtual(record.id);
+    const auto assignment = state.assignments.find(record.assignment);
+    if (assignment != state.assignments.end() && assignment->second.authoritative) {
+      touch_assignment(assignment->first);
+      assignment->second.authoritative = false;
+      assignment->second.state = AssignmentState::Revoked;
+      assignment->second.revoked_at = now;
+      assignment->second.reason = reason;
+      state.accounting.backing_revocations += 1;
+      touch_header();
+    }
+    release_holder(record);
+    for (BackingHistoryEntry& entry : record.backing_history) {
+      entry.current = false;
+      if (entry.to == 0) entry.to = now;
+    }
+    record.assignment = BackingAssignmentId{};
+    record.backing = BackingId{};
+    record.backing_class = BackingClass::Unknown;
+    record.multiplexing = MultiplexingMode::None;
+    record.isolation_class = IsolationClass::Unknown;
+    record.isolation = IsolationProfile{};
+    rebuild_projection(record);
+  }
+
+  // The backing under a virtual accelerator is gone or is no longer what the
+  // binding was validated against. A sealed virtual accelerator stays sealed;
+  // one that was using the backing needs an explicit recovery.
+  void lose_binding(VirtualAcceleratorRecord& record, const std::string& reason, UnixMicros now, bool idle_too) {
+    fence_leases(record, reason, now);
+    drop_binding(record, reason, now);
+    const bool sealed = record.state == VirtualLifecycleState::Fenced || lifecycle_is_terminal(record.state);
+    const bool idle = record.state == VirtualLifecycleState::Provisioned ||
+                      record.state == VirtualLifecycleState::Suspended ||
+                      record.state == VirtualLifecycleState::RecoveryRequired;
+    if (!sealed && (idle_too || !idle)) {
+      record.state = VirtualLifecycleState::RecoveryRequired;
+      record.state_generation = record.state_generation.next();
+      record.state_reason = reason;
+    }
+    record.generation = record.generation.next();
+    record.updated_at = now;
+  }
+
+  // Device allocations end with the process that made them or with the device
+  // itself. What they took of a budget comes back, because nobody can free
+  // them any more.
+  void forget_allocations(PhysicalDeviceId device) {
+    for (auto& entry : state.virtuals) {
+      if (entry.second.physical != device || entry.second.allocated_bytes == 0) continue;
+      touch_virtual(entry.first);
+      entry.second.allocated_bytes = 0;
+    }
+  }
+
   // Always touch before mutating: the undo log must capture the pre-mutation
   // value, or a rolled-back operation would restore the mutated record.
   Status transition(VirtualAcceleratorRecord& record, VirtualLifecycleState target, std::string reason) {
@@ -1451,6 +1722,7 @@ struct VirtualizationRuntime::Impl {
       return Status(legal.code(), legal.detail() + " for virtual accelerator " + record.id.str());
     }
     const bool keeps_leases = lifecycle_allows_leases(record.state) && lifecycle_allows_leases(target);
+    const VirtualAcceleratorGeneration bound_to = record.generation;
     touch_virtual(record.id);
     record.state = target;
     record.state_generation = record.state_generation.next();
@@ -1464,6 +1736,7 @@ struct VirtualizationRuntime::Impl {
       for (LeaseId lease_id : record.leases) {
         auto lease = state.leases.find(lease_id);
         if (lease == state.leases.end() || !lease_state_is_live(lease->second.state)) continue;
+        if (lease->second.virtual_generation != bound_to) continue;
         touch_lease(lease_id);
         lease->second.virtual_generation = record.generation;
       }
@@ -1618,6 +1891,21 @@ Status plan_staleness(const MigrationRecord& migration, const VirtualAccelerator
                                                 " is not the current generation " +
                                                 destination->second.generation.str());
   }
+  const auto source_physical = state.physical.find(plan.source_physical);
+  if (source_physical == state.physical.end() ||
+      source_physical->second.generation != plan.source_physical_generation) {
+    return Status(StatusCode::StalePhysicalDevice, "migration plan source device generation has changed");
+  }
+  const auto destination_physical = state.physical.find(plan.destination_physical);
+  if (destination_physical == state.physical.end() ||
+      destination_physical->second.generation != plan.destination_physical_generation) {
+    return Status(StatusCode::StalePhysicalDevice, "migration plan destination device generation has changed");
+  }
+  if (plan.projection_generation != record.projection.generation) {
+    return Status(StatusCode::StaleMigration, "migration plan targets capability projection generation " +
+                                                  plan.projection_generation.str() + " but the current generation is " +
+                                                  record.projection.generation.str());
+  }
   const auto tenant = state.tenants.find(plan.tenant);
   if (tenant == state.tenants.end()) {
     return Status(StatusCode::StaleTenant, "migration plan tenant no longer exists");
@@ -1650,8 +1938,6 @@ VirtualView make_view(const VirtualizationState& state, const VirtualAccelerator
   view.allocated_bytes = record.allocated_bytes;
   view.created_at = record.created_at;
   view.updated_at = record.updated_at;
-  view.backing_class = record.backing_class;
-  view.backing_mechanism = record.projection.mechanism;
 
   const MigrationCapability capability = migration_capability(state.policy, record.contract);
   view.migration_supported = capability.supported;
@@ -1662,7 +1948,10 @@ VirtualView make_view(const VirtualizationState& state, const VirtualAccelerator
 
   switch (state.policy.transparency) {
     case BackingTransparency::Opaque:
+      // Class, provenance and mechanism are what a summary discloses, so an
+      // opaque view says nothing about them either.
       view.backing_disclosed = false;
+      view.projection.mechanism.clear();
       break;
     case BackingTransparency::Summary:
       view.backing_disclosed = true;
@@ -1678,18 +1967,20 @@ VirtualView make_view(const VirtualizationState& state, const VirtualAccelerator
       break;
   }
   const auto backing = state.backings.find(record.backing);
-  if (backing != state.backings.end()) {
-    view.backing_provenance = backing->second.provenance;
-    view.backing_mechanism = backing->second.mechanism;
-    if (state.policy.transparency == BackingTransparency::Full) {
-      const auto physical = state.physical.find(backing->second.physical);
-      if (physical != state.physical.end()) {
-        view.physical_stable_key = physical->second.stable_key;
-        view.physical_model = physical->second.model;
-      }
+  if (state.policy.transparency != BackingTransparency::Opaque) {
+    view.backing_class = record.backing_class;
+    view.backing_mechanism = record.projection.mechanism;
+    if (backing != state.backings.end()) {
+      view.backing_provenance = backing->second.provenance;
+      view.backing_mechanism = backing->second.mechanism;
     }
-  } else {
-    view.backing_provenance = Provenance::Unknown;
+  }
+  if (backing != state.backings.end() && state.policy.transparency == BackingTransparency::Full) {
+    const auto physical = state.physical.find(backing->second.physical);
+    if (physical != state.physical.end()) {
+      view.physical_stable_key = physical->second.stable_key;
+      view.physical_model = physical->second.model;
+    }
   }
   if (auth.lease.has_value()) {
     const auto lease = state.leases.find(*auth.lease);
@@ -1729,6 +2020,7 @@ Status VirtualizationRuntime::start() {
     if (!opened.ok()) return opened;
   }
 
+  impl.store_failed = false;
   impl.begin_op();
   OpContext context;
   context.operation = "coordinator_start";
@@ -1785,12 +2077,25 @@ Status VirtualizationRuntime::start() {
         impl.touch_virtual(record.id);
         record.active_attachments = 0;
       }
+      // The agents end with the coordinator they were connected to, and their
+      // device allocations with them. Nobody could free these any more.
+      if (record.allocated_bytes != 0) {
+        impl.touch_virtual(record.id);
+        record.allocated_bytes = 0;
+      }
       if (record.state == VirtualLifecycleState::Attached || record.state == VirtualLifecycleState::Active ||
           record.state == VirtualLifecycleState::Draining) {
         impl.touch_virtual(record.id);
         record.state = VirtualLifecycleState::Provisioned;
         record.state_generation = record.state_generation.next();
         record.state_reason = "coordinator restart invalidated process-local attachment authority";
+        record.generation = record.generation.next();
+        record.updated_at = now;
+      }
+      // State written before bindings were dropped with their assignment may
+      // still name a backing whose assignment was revoked.
+      if (record.backing.valid() && record.state != VirtualLifecycleState::Migrating && !impl.holds_binding(record)) {
+        impl.drop_binding(record, "the assignment was revoked before the restart", now);
         record.generation = record.generation.next();
         record.updated_at = now;
       }
@@ -1969,12 +2274,17 @@ Result<AgentSession> VirtualizationRuntime::register_agent(std::string name, std
   std::lock_guard<std::mutex> lock(impl.mutex);
   if (name.empty()) return Status(StatusCode::InvalidArgument, "agent name must not be empty");
   if (name.size() > 128) return Status(StatusCode::InvalidArgument, "agent name is longer than 128 bytes");
+  const Status usable = impl.guard_store();
+  if (!usable.ok()) return usable;
 
-  AgentId id = requested;
-  if (!id.valid()) id = impl.next_agent_id();
-  if (impl.agents.find(id) != impl.agents.end() && impl.agents[id].connected) {
-    return Status(StatusCode::AlreadyExists, "agent " + id.str() + " already has a live session");
+  const auto previous = impl.agents.find(requested);
+  if (requested.valid() && previous != impl.agents.end() && previous->second.connected) {
+    return Status(StatusCode::AlreadyExists, "agent " + requested.str() + " already has a live session");
   }
+
+  impl.begin_op();
+  AgentId id = requested;
+  while (!id.valid() || (id != requested && impl.agents.find(id) != impl.agents.end())) id = impl.next_agent_id();
 
   AgentSession session;
   session.id = id;
@@ -1987,12 +2297,11 @@ Result<AgentSession> VirtualizationRuntime::register_agent(std::string name, std
   session.connected_at = impl.clock->now_micros();
   session.last_seen = session.connected_at;
   session.connection_id = connection_id;
-  impl.agents[id] = session;
   impl.state.accounting.agent_boots += 1;
-  impl.begin_op();
   impl.touch_header();
   const Status persisted = impl.commit();
   if (!persisted.ok()) return persisted;
+  impl.agents[id] = session;
   return session;
 }
 
@@ -2023,7 +2332,34 @@ Status VirtualizationRuntime::agent_disconnected(AgentId id, AgentBootId boot) {
                   "presented agent boot does not match the live session for agent " + id.str());
   }
   it->second.connected = false;
-  return Status{};
+
+  // Nothing is left that could vouch for the devices this session presented:
+  // their evidence has to be presented again before they are used, and the
+  // device allocations its process made are gone.
+  std::vector<PhysicalDeviceId> presented;
+  for (const auto& entry : impl.state.physical) {
+    if (entry.second.agent == id && entry.second.boot == boot && entry.second.present) presented.push_back(entry.first);
+  }
+  if (presented.empty() || !impl.guard_store().ok()) return Status{};
+  impl.begin_op();
+  OpContext ctx;
+  ctx.operation = "agent_disconnected";
+  ctx.epoch = impl.state.epoch;
+  for (PhysicalDeviceId device : presented) {
+    impl.touch_physical(device);
+    PhysicalDeviceRecord& physical = impl.state.physical[device];
+    physical.present = false;
+    for (BackingId backing_id : physical.backings) {
+      const auto backing = impl.state.backings.find(backing_id);
+      if (backing == impl.state.backings.end()) continue;
+      impl.touch_backing(backing_id);
+      backing->second.available = false;
+      backing->second.evidence_fresh = false;
+    }
+    impl.forget_allocations(device);
+  }
+  impl.recompute_derived_accounting();
+  return impl.finalize(ctx, Status{}, AuditKind::BackingChange);
 }
 
 std::vector<AgentSession> VirtualizationRuntime::list_agents() const {
@@ -2072,6 +2408,41 @@ bool same_physical_identity(const PhysicalDeviceRecord& record, const PhysicalDe
          record.architecture == descriptor.architecture;
 }
 
+// Whether a presented backing is still the mechanism its holders were
+// validated against.
+bool same_mechanism(const BackingRecord& record, const BackingDescriptor& source, Provenance provenance) {
+  IsolationProfile isolation;
+  for (const IsolationClaim& claim : source.isolation) isolation.set(claim);
+  const MultiplexingMode multiplexing =
+      source.multiplexing == MultiplexingMode::None ? default_multiplexing_for(source.klass) : source.multiplexing;
+  return record.klass == source.klass && record.provenance == provenance && record.mechanism == source.mechanism &&
+         record.multiplexing == multiplexing && record.isolation_class == source.isolation_class &&
+         record.isolation.fingerprint() == isolation.fingerprint() &&
+         record.capabilities.fingerprint() == source.capabilities.fingerprint() &&
+         record.capacity_bytes == source.capacity_bytes && record.compute_units == source.compute_units &&
+         record.exclusive == source.exclusive;
+}
+
+// Everything a descriptor says is stored, so none of its texts may be longer
+// than what is read back.
+bool descriptor_text_is_bounded(const PhysicalDeviceDescriptor& descriptor) {
+  auto bounded = [](const std::string& text) { return text.size() <= kMaxSuppliedText; };
+  if (!bounded(descriptor.vendor) || !bounded(descriptor.model) || !bounded(descriptor.driver_version) ||
+      !bounded(descriptor.architecture) || !bounded(descriptor.mechanism)) {
+    return false;
+  }
+  for (const BackingDescriptor& backing : descriptor.backings) {
+    if (!bounded(backing.label) || !bounded(backing.mechanism) || !bounded(backing.external_partition_ref)) return false;
+    for (const IsolationClaim& claim : backing.isolation) {
+      if (!bounded(claim.mechanism) || !bounded(claim.rationale)) return false;
+    }
+    for (const CapabilityEntry& entry : backing.capabilities.entries()) {
+      if (!bounded(entry.text) || !bounded(entry.provenance)) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 Result<PhysicalDeviceRecord> VirtualizationRuntime::register_physical(const Authority& auth, AgentId agent,
@@ -2111,7 +2482,12 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
   if (status.ok() && descriptor.provenance == Provenance::Unknown) {
     status = Status(StatusCode::InvalidArgument, "physical device descriptor must declare its provenance");
   }
+  if (status.ok() && !descriptor_text_is_bounded(descriptor)) {
+    status = Status(StatusCode::InvalidArgument, "a physical device descriptor text is longer than " +
+                                                     std::to_string(kMaxSuppliedText) + " bytes");
+  }
   if (status.ok()) {
+    std::set<std::string_view> labels;
     for (const BackingDescriptor& backing : descriptor.backings) {
       if (backing.klass == BackingClass::Unknown) {
         status = Status(StatusCode::InvalidArgument, "backing descriptor must declare its class");
@@ -2132,6 +2508,10 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
                             "; SYNTHETIC mechanisms are never relabelled REAL");
         break;
       }
+      if (!labels.insert(backing.label).second) {
+        status = Status(StatusCode::InvalidArgument, "physical device descriptor repeats backing '" + backing.label + "'");
+        break;
+      }
       if (backing.isolation.empty()) {
         status = Status(StatusCode::InvalidArgument,
                         "backing descriptor must carry an isolation claim for every dimension");
@@ -2139,8 +2519,19 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
       }
     }
   }
-  if (status.ok() && impl.state.physical.size() >= kMaxPhysicalDevices) {
+  PhysicalDeviceRecord* target = nullptr;
+  for (auto& entry : impl.state.physical) {
+    if (entry.second.stable_key == descriptor.stable_key) {
+      target = &entry.second;
+      break;
+    }
+  }
+  // A known device is refreshed, which takes no place in the registry.
+  if (status.ok() && target == nullptr && impl.state.physical.size() >= kMaxPhysicalDevices) {
     status = Status(StatusCode::LimitExceeded, "physical device registry is full");
+  }
+  if (status.ok() && !impl.make_room_for_evidence()) {
+    status = Status(StatusCode::LimitExceeded, "evidence record count has reached the policy maximum");
   }
 
   if (!status.ok()) {
@@ -2149,14 +2540,7 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
   }
 
   const UnixMicros now = impl.clock->now_micros();
-  PhysicalDeviceRecord* target = nullptr;
   bool generation_changed = false;
-  for (auto& entry : impl.state.physical) {
-    if (entry.second.stable_key == descriptor.stable_key) {
-      target = &entry.second;
-      break;
-    }
-  }
   if (target == nullptr) {
     PhysicalDeviceRecord record;
     record.id = PhysicalDeviceId::from_value(impl.next_id());
@@ -2169,6 +2553,9 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
     generation_changed = !same_physical_identity(*target, descriptor);
     impl.touch_physical(target->id);
     if (generation_changed) target->generation = target->generation.next();
+    // Another agent process presents the device now; what the previous one
+    // allocated on it ended with that process.
+    if (target->boot != boot) impl.forget_allocations(target->id);
   }
 
   target->agent = agent;
@@ -2215,6 +2602,8 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
 
   // Materialise backings for this device. A backing that already exists is
   // refreshed, never duplicated.
+  std::set<BackingId> presented;
+  std::vector<BackingId> invalidated;
   for (const BackingDescriptor& source : descriptor.backings) {
     BackingRecord* backing = nullptr;
     for (auto& entry : impl.state.backings) {
@@ -2237,7 +2626,11 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
     } else {
       impl.touch_backing(backing->id);
       backing->generation = backing->generation.next();
+      if (generation_changed || !same_mechanism(*backing, source, descriptor.provenance)) {
+        invalidated.push_back(backing->id);
+      }
     }
+    presented.insert(backing->id);
     backing->physical_generation = target->generation;
     backing->klass = source.klass;
     backing->provenance = descriptor.provenance;
@@ -2261,51 +2654,33 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::Impl::do_register_physical(
     backing->external_partition_ref = source.external_partition_ref;
   }
 
-  if (!generation_changed) {
-    // Same device, fresh evidence: previously assigned backings become usable
-    // again, but every virtual accelerator still has to re-attach because the
-    // coordinator epoch advanced.
-    for (BackingId id : target->backings) {
-      const auto it = impl.state.backings.find(id);
-      if (it == impl.state.backings.end()) continue;
-      impl.touch_backing(id);
-      it->second.available = true;
-      it->second.evidence_fresh = true;
-      it->second.evidence_at = now;
-      it->second.evidence = target->evidence;
-      it->second.evidence_generation = target->evidence_generation;
-    }
-  } else {
-    // A different device now occupies the same identity slot. Every backing of
-    // the previous device loses its evidence and any binding is invalidated.
-    for (BackingId id : target->backings) {
-      const auto it = impl.state.backings.find(id);
-      if (it == impl.state.backings.end()) continue;
-      const auto assignment = impl.state.assignments.find(it->second.active_assignment);
-      if (assignment != impl.state.assignments.end() && assignment->second.authoritative) {
-        impl.touch_assignment(assignment->first);
-        assignment->second.authoritative = false;
-        assignment->second.state = AssignmentState::Revoked;
-        assignment->second.revoked_at = now;
-        assignment->second.reason = "the physical device generation changed under this backing";
-        impl.state.accounting.backing_revocations += 1;
-        const auto holder = impl.state.virtuals.find(assignment->second.virtual_id);
-        if (holder != impl.state.virtuals.end() &&
-            holder->second.state != VirtualLifecycleState::Retired) {
-          impl.touch_virtual(holder->first);
-          holder->second.state = VirtualLifecycleState::RecoveryRequired;
-          holder->second.state_generation = holder->second.state_generation.next();
-          holder->second.state_reason =
-              "the physical device generation changed; the binding must be re-established";
-          holder->second.generation = holder->second.generation.next();
-          holder->second.updated_at = now;
-        }
-      }
-      impl.touch_backing(id);
-      it->second.assigned_to = VirtualAcceleratorId{};
-      it->second.active_assignment = BackingAssignmentId{};
+  // A backing the device no longer presents is gone, whatever was known about
+  // it before.
+  for (BackingId id : target->backings) {
+    const auto it = impl.state.backings.find(id);
+    if (it == impl.state.backings.end() || presented.count(id) != 0) continue;
+    impl.touch_backing(id);
+    it->second.generation = it->second.generation.next();
+    it->second.physical_generation = target->generation;
+    it->second.available = false;
+    it->second.evidence_fresh = false;
+    invalidated.push_back(id);
+  }
+  // Virtual accelerators bound to a backing that is gone, or that is not the
+  // mechanism they were validated against, lose the binding; all others keep
+  // it and only have to re-attach where the coordinator epoch advanced.
+  if (generation_changed) impl.forget_allocations(target->id);
+  for (BackingId id : invalidated) {
+    for (VirtualAcceleratorId holder : impl.holders_of(id)) {
+      const auto record = impl.state.virtuals.find(holder);
+      if (record == impl.state.virtuals.end()) continue;
+      impl.lose_binding(record->second,
+                        generation_changed ? "the physical device generation changed; the binding must be re-established"
+                                           : "the backing changed or is gone; the binding must be re-established",
+                        now, true);
     }
   }
+  if (generation_changed || !invalidated.empty()) impl.recompute_derived_accounting();
   impl.state.accounting.physical_registered += 1;
   impl.touch_header();
 
@@ -2328,6 +2703,10 @@ Result<PhysicalDeviceRecord> VirtualizationRuntime::refresh_physical(const Autho
     return Status(StatusCode::StalePhysicalDevice, "presented physical generation " + generation.str() +
                                                        " is not the current generation " +
                                                        it->second.generation.str() + " for " + id.str());
+  }
+  if (it->second.stable_key != descriptor.stable_key) {
+    return Status(StatusCode::InvalidArgument, "the descriptor of '" + bounded_text(descriptor.stable_key) +
+                                                   "' does not describe physical device " + id.str());
   }
   return impl.do_register_physical(auth, it->second.agent, it->second.boot, descriptor);
 }
@@ -2352,6 +2731,7 @@ std::vector<PhysicalDeviceRecord> VirtualizationRuntime::list_physical() const {
 Status VirtualizationRuntime::physical_lost(PhysicalDeviceId id, PhysicalDeviceGeneration generation,
                                             std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "physical_lost";
@@ -2385,50 +2765,13 @@ Status VirtualizationRuntime::physical_lost(PhysicalDeviceId id, PhysicalDeviceG
     impl.touch_backing(backing_id);
     backing->second.available = false;
     backing->second.evidence_fresh = false;
-    if (!backing->second.assigned_to.valid()) continue;
-
-    const VirtualAcceleratorId holder = backing->second.assigned_to;
-    auto virtual_it = impl.state.virtuals.find(holder);
-    if (virtual_it == impl.state.virtuals.end()) continue;
-    VirtualAcceleratorRecord& record = virtual_it->second;
-    impl.touch_virtual(holder);
-    if (record.state == VirtualLifecycleState::Attached || record.state == VirtualLifecycleState::Active ||
-        record.state == VirtualLifecycleState::Draining) {
-      record.state = VirtualLifecycleState::RecoveryRequired;
-      record.state_generation = record.state_generation.next();
-      record.state_reason = "backing device disappeared: " + reason;
-      record.generation = record.generation.next();
-      record.updated_at = now;
-    }
-    impl.fence_leases(record, "backing device disappeared: " + reason, now);
-    if (record.assignment.valid()) {
-      auto assignment = impl.state.assignments.find(record.assignment);
-      if (assignment != impl.state.assignments.end() && assignment->second.authoritative) {
-        impl.touch_assignment(assignment->first);
-        assignment->second.authoritative = false;
-        assignment->second.state = AssignmentState::Revoked;
-        assignment->second.revoked_at = now;
-        assignment->second.reason = "physical device disappeared";
-        impl.state.accounting.backing_revocations += 1;
-      }
-    }
-    backing->second.assigned_to = VirtualAcceleratorId{};
-    backing->second.active_assignment = BackingAssignmentId{};
-  }
-  for (auto& entry : impl.state.tenants) {
-    TenantRecord& tenant = entry.second;
-    std::uint32_t live = 0;
-    for (VirtualAcceleratorId owned : tenant.owned) {
-      const auto record = impl.state.virtuals.find(owned);
-      if (record == impl.state.virtuals.end()) continue;
-      live += record->second.active_attachments;
-    }
-    if (live != tenant.active_attachments) {
-      impl.touch_tenant(tenant.id);
-      tenant.active_attachments = live;
-      tenant.updated_at = now;
+    for (VirtualAcceleratorId holder : impl.holders_of(backing_id)) {
+      const auto virtual_it = impl.state.virtuals.find(holder);
+      if (virtual_it == impl.state.virtuals.end()) continue;
+      impl.lose_binding(virtual_it->second, "backing device disappeared: " + reason, now, false);
     }
   }
+  impl.forget_allocations(id);
   impl.state.accounting.physical_lost += 1;
   impl.recompute_derived_accounting();
   impl.touch_header();
@@ -2499,38 +2842,22 @@ Result<VirtualizationPolicy> VirtualizationRuntime::set_policy(const Authority& 
     }
     record.policy_generation = updated.generation;
 
+    // Only what the policy demands of the mechanism is judged here. Whether
+    // the backing can be used right now is a matter of evidence: after a
+    // restart nothing has been presented again yet, and that takes no binding
+    // away.
     bool backing_ok = true;
     const auto backing = impl.state.backings.find(record.backing);
     if (backing != impl.state.backings.end()) {
       const auto physical = impl.state.physical.find(backing->second.physical);
       backing_ok = validate_backing_for(backing->second,
                                         physical != impl.state.physical.end() ? &physical->second : nullptr,
-                                        record, updated, impl.state)
+                                        record, updated, impl.state, now, BackingCheck::Compatibility)
                        .ok();
     }
     if (!backing_ok) {
-      if (record.assignment.valid()) {
-        auto assignment = impl.state.assignments.find(record.assignment);
-        if (assignment != impl.state.assignments.end() && assignment->second.authoritative) {
-          impl.touch_assignment(assignment->first);
-          assignment->second.authoritative = false;
-          assignment->second.state = AssignmentState::Revoked;
-          assignment->second.revoked_at = now;
-          assignment->second.reason = "policy generation advanced and the backing no longer satisfies the contract";
-          impl.state.accounting.backing_revocations += 1;
-        }
-      }
-      if (backing != impl.state.backings.end()) {
-        impl.touch_backing(backing->first);
-        backing->second.assigned_to = VirtualAcceleratorId{};
-        backing->second.active_assignment = BackingAssignmentId{};
-      }
-      record.assignment = BackingAssignmentId{};
-      record.state = VirtualLifecycleState::RecoveryRequired;
-      record.state_generation = record.state_generation.next();
-      record.state_reason = "policy generation advanced; the current backing no longer satisfies the new policy";
-      record.generation = record.generation.next();
-      record.updated_at = now;
+      impl.lose_binding(record, "policy generation advanced; the current backing no longer satisfies the new policy", now,
+                        true);
     }
     // The capability projection is generation-bound to the policy, so it is
     // rebuilt on both branches.
@@ -2623,6 +2950,7 @@ std::vector<TenantRecord> VirtualizationRuntime::list_tenants() const {
 Status VirtualizationRuntime::fence_tenant(const Authority& auth, TenantId id, TenantGeneration generation,
                                            std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "fence_tenant";
@@ -2701,6 +3029,7 @@ Result<TenantRecord> VirtualizationRuntime::transfer_ownership(const Authority& 
   auto record = impl.resolve_virtual(auth);
   if (status.ok() && !record.ok()) status = record.status();
   if (status.ok()) status = impl.require_owner(*record.value(), *tenant.value());
+  if (status.ok()) status = impl.require_mutable(*record.value());
   auto destination = impl.state.tenants.find(new_owner);
   if (status.ok() && destination == impl.state.tenants.end()) {
     status = Status(StatusCode::NotFound, "destination tenant " + new_owner.str() + " is not known");
@@ -2727,19 +3056,18 @@ Result<TenantRecord> VirtualizationRuntime::transfer_ownership(const Authority& 
   TenantRecord& dest = destination->second;
   ctx.adopt(target);
 
-  // Ownership transfer invalidates every lease granted to the previous owner.
+  impl.touch_virtual(target.id);
+  impl.touch_tenant(source.id);
+  impl.touch_tenant(dest.id);
+  // Ownership transfer invalidates every lease granted to the previous owner,
+  // whose other virtual accelerators keep theirs.
   impl.fence_leases(target, "ownership transferred to tenant " + new_owner.str(), now);
   source.owned.erase(std::remove(source.owned.begin(), source.owned.end(), target.id), source.owned.end());
-  source.active_attachments = 0;
   source.updated_at = now;
-  impl.touch_tenant(source.id);
 
   dest.owned.push_back(target.id);
   std::sort(dest.owned.begin(), dest.owned.end());
   dest.updated_at = now;
-  impl.touch_tenant(dest.id);
-
-  impl.touch_virtual(target.id);
   target.owner = dest.id;
   target.owner_generation = dest.generation;
   target.active_attachments = 0;
@@ -2807,7 +3135,10 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::create_virtual(const Aut
   if (status.ok() && contract.compute_share_milli > impl.state.policy.max_compute_share_milli) {
     status = Status(StatusCode::PolicyViolation, "contract compute share exceeds the policy maximum");
   }
-  if (status.ok() && impl.state.virtuals.size() >= impl.state.policy.max_virtual_accelerators) {
+  // Retired virtual accelerators stay on record but take no place.
+  if (status.ok() && impl.state.virtuals.size() - std::min<std::uint64_t>(impl.state.virtuals.size(),
+                                                                          impl.state.accounting.virtual_retired) >=
+                         impl.state.policy.max_virtual_accelerators) {
     status = Status(StatusCode::LimitExceeded, "virtual accelerator count has reached the policy maximum of " +
                                                    std::to_string(impl.state.policy.max_virtual_accelerators));
   }
@@ -2901,7 +3232,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::update_contract(const Au
     const Status compatible =
         validate_backing_for(backing->second,
                              physical != impl.state.physical.end() ? &physical->second : nullptr, probe,
-                             impl.state.policy, impl.state);
+                             impl.state.policy, impl.state, impl.clock->now_micros(), BackingCheck::Usability);
     if (!compatible.ok()) {
       const Status persisted = impl.finalize(ctx, compatible, AuditKind::AuthorityRefusal);
       return persisted.ok() ? compatible : persisted;
@@ -2913,6 +3244,14 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::update_contract(const Au
   target.contract = contract;
   target.contract.id = ResourceContractId::from_value(impl.next_id());
   target.contract.generation = target.contract.generation.next();
+  // The live leases were granted under the previous contract and are bound to
+  // the previous generation, so the tenant attaches again.
+  impl.fence_leases(target, "the resource contract changed", now);
+  if (lifecycle_allows_leases(target.state)) {
+    target.state = VirtualLifecycleState::Provisioned;
+    target.state_generation = target.state_generation.next();
+    target.state_reason = "the resource contract changed; the tenant must re-attach";
+  }
   target.generation = target.generation.next();
   target.updated_at = now;
   impl.rebuild_projection(target);
@@ -2931,6 +3270,7 @@ Status simple_transition(ImplT& impl, const Authority& auth, OpContext& ctx, Vir
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
   if (status.ok()) status = impl.check_request(auth, ctx.operation);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -2968,6 +3308,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::activate(const Authority
   Status status = impl.guard_store();
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -3020,6 +3361,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::activate(const Authority
 
 Result<VirtualAcceleratorRecord> VirtualizationRuntime::drain(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "drain";
@@ -3037,6 +3379,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::drain(const Authority& a
 
 Result<VirtualAcceleratorRecord> VirtualizationRuntime::resolve_recovery(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "resolve_recovery";
@@ -3076,6 +3419,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::resolve_recovery(const A
 
 Result<VirtualAcceleratorRecord> VirtualizationRuntime::suspend(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "suspend";
@@ -3087,6 +3431,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::suspend(const Authority&
   Status status = impl.guard_store();
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -3122,32 +3467,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::suspend(const Authority&
   ctx.adopt(value);
   // Suspend is deliberately the no-backing mode: it releases the authoritative
   // assignment instead of pretending to keep it.
-  if (value.assignment.valid()) {
-    auto assignment = impl.state.assignments.find(value.assignment);
-    if (assignment != impl.state.assignments.end() && assignment->second.authoritative) {
-      impl.touch_assignment(assignment->first);
-      assignment->second.authoritative = false;
-      assignment->second.state = AssignmentState::Revoked;
-      assignment->second.revoked_at = now;
-      assignment->second.reason = "virtual accelerator suspended: " + reason;
-      impl.state.accounting.backing_revocations += 1;
-    }
-  }
-  auto backing = impl.state.backings.find(value.backing);
-  if (backing != impl.state.backings.end()) {
-    impl.touch_backing(backing->first);
-    backing->second.assigned_to = VirtualAcceleratorId{};
-    backing->second.active_assignment = BackingAssignmentId{};
-  }
-  impl.touch_virtual(value.id);
-  for (BackingHistoryEntry& entry : value.backing_history) entry.current = false;
-  value.assignment = BackingAssignmentId{};
-  value.backing = BackingId{};
-  value.backing_class = BackingClass::Unknown;
-  value.multiplexing = MultiplexingMode::None;
-  value.isolation_class = IsolationClass::Unknown;
-  value.isolation = IsolationProfile{};
-  impl.rebuild_projection(value);
+  impl.drop_binding(value, "virtual accelerator suspended: " + reason, now);
   status = impl.transition(value, VirtualLifecycleState::Suspended, reason);
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
@@ -3162,6 +3482,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::suspend(const Authority&
 
 Result<VirtualAcceleratorRecord> VirtualizationRuntime::resume(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "resume";
@@ -3200,6 +3521,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::resume(const Authority& 
 
 Result<VirtualAcceleratorRecord> VirtualizationRuntime::fence_virtual(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "fence_virtual";
@@ -3243,6 +3565,7 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::fence_virtual(const Auth
 
 Result<VirtualAcceleratorRecord> VirtualizationRuntime::retire_virtual(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "retire_virtual";
@@ -3258,7 +3581,12 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::retire_virtual(const Aut
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
   if (status.ok() && !record.ok()) status = record.status();
-  if (status.ok()) status = impl.require_owner(*record.value(), *tenant.value());
+  if (status.ok()) {
+    // Fencing a tenant seals its virtual accelerators, and a sealed one always
+    // stays reclaimable: retirement only gives authority up.
+    const Status owned = impl.require_owner(*record.value(), *tenant.value());
+    if (!owned.ok() && owned.code() != StatusCode::TenantFenced) status = owned;
+  }
   if (status.ok() && record.value()->state == VirtualLifecycleState::Retired) {
     status = Status(StatusCode::VirtualRetired, "virtual accelerator is already retired");
   }
@@ -3275,38 +3603,32 @@ Result<VirtualAcceleratorRecord> VirtualizationRuntime::retire_virtual(const Aut
   impl.touch_tenant(owner.id);
   owner.owned.erase(std::remove(owner.owned.begin(), owner.owned.end(), value.id), owner.owned.end());
 
-  if (value.assignment.valid()) {
-    auto assignment = impl.state.assignments.find(value.assignment);
-    if (assignment != impl.state.assignments.end() && assignment->second.authoritative) {
-      impl.touch_assignment(assignment->first);
-      assignment->second.authoritative = false;
-      assignment->second.state = AssignmentState::Revoked;
-      assignment->second.revoked_at = now;
-      assignment->second.reason = "virtual accelerator retired";
-      impl.state.accounting.backing_revocations += 1;
+  // An unfinished migration ends with the identity it was moving.
+  const auto in_flight = impl.state.migrations.find(value.migration);
+  if (in_flight != impl.state.migrations.end() && !migration_state_is_terminal(in_flight->second.state)) {
+    impl.touch_migration(in_flight->first);
+    MigrationRecord& migration = in_flight->second;
+    if (migration_state_after_cutover(migration.state)) {
+      migration.state = MigrationState::Completed;
+    } else {
+      migration.state = MigrationState::Aborted;
+      migration.source_authoritative = false;
+      impl.state.accounting.migrations_aborted += 1;
+      const auto prepared = impl.state.assignments.find(migration.destination_assignment);
+      if (prepared != impl.state.assignments.end()) {
+        impl.touch_assignment(prepared->first);
+        prepared->second.state = AssignmentState::Failed;
+        prepared->second.revoked_at = now;
+        prepared->second.reason = "virtual accelerator retired";
+      }
     }
+    migration.completed_at = now;
+    migration.note = "the virtual accelerator was retired";
   }
-  auto backing = impl.state.backings.find(value.backing);
-  if (backing != impl.state.backings.end()) {
-    impl.touch_backing(backing->first);
-    backing->second.assigned_to = VirtualAcceleratorId{};
-    backing->second.active_assignment = BackingAssignmentId{};
-  }
-  impl.touch_virtual(value.id);
-  for (BackingHistoryEntry& entry : value.backing_history) {
-    entry.current = false;
-    if (entry.to == 0) entry.to = now;
-  }
+  impl.drop_binding(value, "virtual accelerator retired", now);
   value.active_attachments = 0;
   value.retired_at = now;
   value.retirement_reason = reason;
-  value.assignment = BackingAssignmentId{};
-  value.backing = BackingId{};
-  value.backing_class = BackingClass::Unknown;
-  value.multiplexing = MultiplexingMode::None;
-  value.isolation_class = IsolationClass::Unknown;
-  value.isolation = IsolationProfile{};
-  impl.rebuild_projection(value);
   status = impl.transition(value, VirtualLifecycleState::Retired, reason);
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
@@ -3361,15 +3683,12 @@ Result<BackingAssignment> VirtualizationRuntime::Impl::do_assign_backing(const A
       status = Status(StatusCode::BackingUnavailable,
                       "backing replacement requires an existing authoritative assignment");
     }
-    if (status.ok() && !replacing && value.assignment.valid()) {
-      const auto existing = impl.state.assignments.find(value.assignment);
-      if (existing != impl.state.assignments.end() && existing->second.authoritative) {
-        status = Status(StatusCode::Conflict, "virtual accelerator " + value.id.str() +
-                                                  " already holds an authoritative backing assignment; use "
-                                                  "replace_backing");
-      }
+    if (status.ok() && !replacing && impl.holds_binding(value)) {
+      status = Status(StatusCode::Conflict, "virtual accelerator " + value.id.str() +
+                                                " already holds an authoritative backing assignment; use "
+                                                "replace_backing");
     }
-    if (status.ok() && backing->second.id == value.backing) {
+    if (status.ok() && backing->second.id == value.backing && impl.holds_binding(value)) {
       status = Status(StatusCode::Conflict, "the requested backing is already assigned to this virtual accelerator");
     }
   }
@@ -3378,7 +3697,10 @@ Result<BackingAssignment> VirtualizationRuntime::Impl::do_assign_backing(const A
     const auto physical = impl.state.physical.find(backing->second.physical);
     status = validate_backing_for(backing->second,
                                   physical != impl.state.physical.end() ? &physical->second : nullptr, value,
-                                  impl.state.policy, impl.state);
+                                  impl.state.policy, impl.state, impl.clock->now_micros(), BackingCheck::Usability);
+  }
+  if (status.ok() && !impl.make_room_for_assignment()) {
+    status = Status(StatusCode::LimitExceeded, "assignment count has reached the policy maximum");
   }
   if (!status.ok()) {
     const Status persisted = impl.finalize(context, status, AuditKind::AuthorityRefusal);
@@ -3403,18 +3725,13 @@ Result<BackingAssignment> VirtualizationRuntime::Impl::do_assign_backing(const A
       previous->second.reason = "replaced by a new authoritative assignment";
       impl.state.accounting.backing_revocations += 1;
     }
-    auto previous_backing = impl.state.backings.find(value.backing);
-    if (previous_backing != impl.state.backings.end()) {
-      impl.touch_backing(previous_backing->first);
-      previous_backing->second.assigned_to = VirtualAcceleratorId{};
-      previous_backing->second.active_assignment = BackingAssignmentId{};
-    }
-    impl.touch_virtual(value.id);
-    for (BackingHistoryEntry& entry : value.backing_history) {
-      entry.current = false;
-      if (entry.to == 0) entry.to = now;
-    }
+    impl.release_holder(value);
     impl.fence_leases(value, "backing replaced; the lease was bound to the previous backing generation", now);
+  }
+  impl.touch_virtual(value.id);
+  for (BackingHistoryEntry& entry : value.backing_history) {
+    entry.current = false;
+    if (entry.to == 0) entry.to = now;
   }
 
   BackingAssignment assignment;
@@ -3498,6 +3815,7 @@ Result<BackingAssignment> VirtualizationRuntime::Impl::do_assign_backing(const A
 Result<BackingAssignment> VirtualizationRuntime::assign_backing(const Authority& auth, BackingId backing,
                                                                std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "assign_backing";
@@ -3511,6 +3829,7 @@ Result<BackingAssignment> VirtualizationRuntime::assign_backing(const Authority&
 Result<BackingAssignment> VirtualizationRuntime::replace_backing(const Authority& auth, BackingId destination,
                                                                 std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "replace_backing";
@@ -3570,6 +3889,7 @@ Result<LeaseRecord> VirtualizationRuntime::attach(const Authority& auth) {
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
   if (status.ok()) status = impl.check_request(auth, ctx.operation);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -3604,7 +3924,8 @@ Result<LeaseRecord> VirtualizationRuntime::attach(const Authority& auth) {
           status = Status(StatusCode::StaleAssignment,
                           "backing " + backing->first.str() +
                               " no longer records this virtual accelerator as its authoritative holder");
-        } else if (!backing->second.available || !backing->second.evidence_fresh) {
+        } else if (!backing->second.available ||
+                   !evidence_is_current(backing->second, impl.state.policy, impl.clock->now_micros())) {
           status = Status(StatusCode::BackingUnavailable,
                           "backing " + backing->first.str() +
                               " is not currently available; it must be revalidated before use");
@@ -3622,8 +3943,8 @@ Result<LeaseRecord> VirtualizationRuntime::attach(const Authority& auth) {
                         "virtual accelerator " + value.id.str() + " has reached the policy attachment limit of " +
                             std::to_string(impl.state.policy.max_attachments_per_virtual));
       }
-      if (impl.state.leases.size() >= impl.state.policy.max_leases) {
-        status = Status(StatusCode::LimitExceeded, "lease count has reached the policy maximum");
+      if (status.ok() && !impl.make_room_for_lease()) {
+        status = Status(StatusCode::LimitExceeded, "live lease count has reached the policy maximum");
       }
     }
   }
@@ -3651,12 +3972,18 @@ Result<LeaseRecord> VirtualizationRuntime::attach(const Authority& auth) {
   lease.grant_request = ctx.request;
   lease.state = LeaseState::Active;
   lease.granted_at = now;
-  lease.expires_at = impl.state.policy.max_lease_duration_micros > 0
-                         ? now + static_cast<UnixMicros>(impl.state.policy.max_lease_duration_micros)
-                         : 0;
+  lease.expires_at = impl.lease_expiry(now);
   const LeaseId lease_id = lease.id;
 
   impl.touch_virtual(value.id);
+  // The record lists the leases that can still be live; the settled ones stay
+  // in the lease table.
+  value.leases.erase(std::remove_if(value.leases.begin(), value.leases.end(),
+                                    [&impl](LeaseId id) {
+                                      const auto it = impl.state.leases.find(id);
+                                      return it == impl.state.leases.end() || !lease_state_is_live(it->second.state);
+                                    }),
+                     value.leases.end());
   value.leases.push_back(lease_id);
   std::sort(value.leases.begin(), value.leases.end());
   value.active_attachments += 1;
@@ -3707,6 +4034,7 @@ Result<LeaseRecord> VirtualizationRuntime::renew_lease(const Authority& auth) {
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
   if (status.ok()) status = impl.check_request(auth, ctx.operation);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -3754,9 +4082,7 @@ Result<LeaseRecord> VirtualizationRuntime::renew_lease(const Authority& auth) {
   target.generation = target.generation.next();
   target.renewed_at = now;
   target.renewals += 1;
-  target.expires_at = impl.state.policy.max_lease_duration_micros > 0
-                          ? now + static_cast<UnixMicros>(impl.state.policy.max_lease_duration_micros)
-                          : 0;
+  target.expires_at = impl.lease_expiry(now);
   impl.state.accounting.leases_renewed += 1;
   impl.touch_header();
   ctx.adopt(target);
@@ -3811,6 +4137,7 @@ Status resolve_lease_for(ImplT& impl, const Authority& auth, const std::string& 
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
   if (status.ok()) status = impl.check_request(auth, operation);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto virtual_record = impl.resolve_virtual(auth);
@@ -3898,6 +4225,7 @@ Status VirtualizationRuntime::detach(const Authority& auth) {
 
 Status VirtualizationRuntime::revoke_lease(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "revoke";
@@ -3991,7 +4319,7 @@ Result<MigrationRecord> VirtualizationRuntime::plan_migration(const Authority& a
 
   if (status.ok()) {
     VirtualAcceleratorRecord& value = *record.value();
-    if (!value.assignment.valid() || !value.backing.valid()) {
+    if (!impl.holds_binding(value) || !value.backing.valid()) {
       status = Status(StatusCode::BackingUnavailable,
                       "migration requires an authoritative source backing assignment");
     } else if (value.migration.valid()) {
@@ -4044,10 +4372,10 @@ Result<MigrationRecord> VirtualizationRuntime::plan_migration(const Authority& a
     const auto physical = impl.state.physical.find(destination_backing->second.physical);
     status = validate_backing_for(destination_backing->second,
                                   physical != impl.state.physical.end() ? &physical->second : nullptr, probe,
-                                  impl.state.policy, impl.state);
+                                  impl.state.policy, impl.state, impl.clock->now_micros(), BackingCheck::Usability);
   }
-  if (status.ok() && impl.state.migrations.size() >= impl.state.policy.max_migrations) {
-    status = Status(StatusCode::LimitExceeded, "migration count has reached the policy maximum");
+  if (status.ok() && !impl.make_room_for_migration()) {
+    status = Status(StatusCode::LimitExceeded, "unfinished migration count has reached the policy maximum");
   }
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
@@ -4111,10 +4439,15 @@ Result<MigrationRecord> VirtualizationRuntime::plan_migration(const Authority& a
 
 namespace {
 
-// Shared prologue for the migration phases after planning.
+// Shared prologue for the migration phases after planning. The plan has to be
+// current for every phase that leads to the cutover. The phases that only end
+// a migration do not depend on it: a plan that went stale could otherwise
+// never be aborted, nor a performed cutover be completed.
+enum class PlanCheck { Current, NotNeeded };
+
 template <class ImplT>
 Status migration_prologue(ImplT& impl, const Authority& auth, OpContext& ctx, MigrationRecord*& migration,
-                          VirtualAcceleratorRecord*& record) {
+                          VirtualAcceleratorRecord*& record, PlanCheck check = PlanCheck::Current) {
   Status status = impl.guard_store();
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
@@ -4144,7 +4477,7 @@ Status migration_prologue(ImplT& impl, const Authority& auth, OpContext& ctx, Mi
     } else {
       migration = &it->second;
       record = virtual_record.value();
-      status = plan_staleness(it->second, *record, impl.state);
+      if (check == PlanCheck::Current) status = plan_staleness(it->second, *record, impl.state);
     }
   }
   return status;
@@ -4171,6 +4504,9 @@ Result<MigrationRecord> VirtualizationRuntime::prepare_migration(const Authority
     status = Status(StatusCode::InvalidTransition, "migration is " +
                                                        std::string(migration_state_name(migration->state)) +
                                                        "; preparation requires Planned");
+  }
+  if (status.ok() && !impl.make_room_for_assignment()) {
+    status = Status(StatusCode::LimitExceeded, "assignment count has reached the policy maximum");
   }
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
@@ -4276,7 +4612,7 @@ Result<MigrationRecord> VirtualizationRuntime::commit_migration(const Authority&
     const auto physical = impl.state.physical.find(destination->second.physical);
     status = validate_backing_for(destination->second,
                                   physical != impl.state.physical.end() ? &physical->second : nullptr, *record,
-                                  impl.state.policy, impl.state);
+                                  impl.state.policy, impl.state, impl.clock->now_micros(), BackingCheck::Usability);
   }
   if (!status.ok()) {
     const Status persisted = impl.finalize(ctx, status, AuditKind::AuthorityRefusal);
@@ -4289,7 +4625,6 @@ Result<MigrationRecord> VirtualizationRuntime::commit_migration(const Authority&
 
   auto source_assignment = impl.state.assignments.find(migration->source_assignment);
   auto destination_assignment = impl.state.assignments.find(migration->destination_assignment);
-  auto source_backing = impl.state.backings.find(migration->plan.source_backing);
   auto destination_backing = impl.state.backings.find(migration->plan.destination_backing);
 
   // ---- the cutover point ----
@@ -4297,6 +4632,9 @@ Result<MigrationRecord> VirtualizationRuntime::commit_migration(const Authority&
   // and the source is revoked inside the same durable record set, so no restart
   // can observe both as authoritative.
   impl.touch_virtual(record->id);
+  impl.touch_assignment(source_assignment->first);
+  source_assignment->second.authoritative = false;
+  impl.release_holder(*record);
   record->backing = migration->plan.destination_backing;
   record->backing_generation = destination_assignment->second.backing_generation;
   record->physical = destination_backing->second.physical;
@@ -4331,8 +4669,6 @@ Result<MigrationRecord> VirtualizationRuntime::commit_migration(const Authority&
   history.reason = "migration " + migration->plan.id.str() + " committed";
   record->backing_history.push_back(history);
 
-  impl.touch_assignment(source_assignment->first);
-  source_assignment->second.authoritative = false;
   source_assignment->second.state = AssignmentState::Revoked;
   source_assignment->second.revoked_at = now;
   source_assignment->second.reason = "migration cutover revoked the source authority";
@@ -4345,9 +4681,6 @@ Result<MigrationRecord> VirtualizationRuntime::commit_migration(const Authority&
   destination_assignment->second.virtual_generation = record->generation;
   destination_assignment->second.projection_generation = record->projection.generation;
 
-  impl.touch_backing(source_backing->first);
-  source_backing->second.assigned_to = VirtualAcceleratorId{};
-  source_backing->second.active_assignment = BackingAssignmentId{};
   impl.touch_backing(destination_backing->first);
   destination_backing->second.assigned_to = record->id;
   destination_backing->second.active_assignment = destination_assignment->first;
@@ -4385,7 +4718,7 @@ Result<MigrationRecord> VirtualizationRuntime::complete_migration(const Authorit
 
   MigrationRecord* migration = nullptr;
   VirtualAcceleratorRecord* record = nullptr;
-  Status status = migration_prologue(impl, auth, ctx, migration, record);
+  Status status = migration_prologue(impl, auth, ctx, migration, record, PlanCheck::NotNeeded);
   if (status.ok() && migration->state != MigrationState::Committed) {
     status = Status(StatusCode::InvalidTransition, "migration is " +
                                                        std::string(migration_state_name(migration->state)) +
@@ -4414,6 +4747,7 @@ Result<MigrationRecord> VirtualizationRuntime::complete_migration(const Authorit
 
 Result<MigrationRecord> VirtualizationRuntime::abort_migration(const Authority& auth, std::string reason) {
   auto& impl = *impl_;
+  reason = bounded_text(std::move(reason));
   std::lock_guard<std::mutex> lock(impl.mutex);
   OpContext ctx;
   ctx.operation = "migration_abort";
@@ -4424,7 +4758,7 @@ Result<MigrationRecord> VirtualizationRuntime::abort_migration(const Authority& 
 
   MigrationRecord* migration = nullptr;
   VirtualAcceleratorRecord* record = nullptr;
-  Status status = migration_prologue(impl, auth, ctx, migration, record);
+  Status status = migration_prologue(impl, auth, ctx, migration, record, PlanCheck::NotNeeded);
   if (status.ok() && migration_state_after_cutover(migration->state)) {
     status = Status(StatusCode::InvalidTransition,
                     "migration already crossed the cutover point; the destination is authoritative and the "
@@ -4453,7 +4787,7 @@ Result<MigrationRecord> VirtualizationRuntime::abort_migration(const Authority& 
   }
   impl.touch_migration(migration->plan.id);
   migration->state = MigrationState::Aborted;
-  migration->source_authoritative = true;
+  migration->source_authoritative = impl.holds_binding(*record);
   migration->destination_authoritative = false;
   migration->completed_at = now;
   migration->note = reason;
@@ -4577,6 +4911,8 @@ Result<std::uint64_t> VirtualizationRuntime::reserve_allocation(const Authority&
   Status status = impl.guard_store();
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
+  if (status.ok()) status = impl.check_request(auth, ctx.operation);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -4597,6 +4933,11 @@ Result<std::uint64_t> VirtualizationRuntime::reserve_allocation(const Authority&
                         "ceiling of " + std::to_string(ceiling) + " byte(s) for " + value.id.str() + " (currently " +
                         std::to_string(value.allocated_bytes) + " byte(s) allocated)");
       }
+    }
+    if (status.ok() && (bytes > std::numeric_limits<std::uint64_t>::max() - value.allocated_bytes ||
+                        bytes > std::numeric_limits<std::uint64_t>::max() - impl.state.accounting.bytes_allocated_current)) {
+      status = Status(StatusCode::ContractViolation,
+                      "allocation of " + std::to_string(bytes) + " byte(s) is larger than any device");
     }
     if (status.ok() && value.state != VirtualLifecycleState::Active &&
         value.state != VirtualLifecycleState::Attached) {
@@ -4655,7 +4996,12 @@ Status VirtualizationRuntime::release_allocation(const Authority& auth, std::uin
   if (status.ok() && record == impl.state.virtuals.end()) {
     status = Status(StatusCode::NotFound, "virtual accelerator " + auth.virtual_id->str() + " is not known");
   }
-  if (status.ok()) status = impl.require_owner(record->second, *tenant.value());
+  if (status.ok()) {
+    // A fenced tenant's allocations are settled as well: this gives nothing
+    // back but the accounting.
+    const Status owned = impl.require_owner(record->second, *tenant.value());
+    if (!owned.ok() && owned.code() != StatusCode::TenantFenced) status = owned;
+  }
   if (status.ok() && record->second.allocated_bytes < bytes) {
     status = Status(StatusCode::ContractViolation, "release of " + std::to_string(bytes) +
                                                        " byte(s) exceeds the currently allocated " +
@@ -4688,6 +5034,7 @@ Status VirtualizationRuntime::account_kernel(const Authority& auth, std::uint32_
 
   Status status = impl.guard_store();
   if (status.ok()) status = impl.check_epoch(auth);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -4723,6 +5070,7 @@ Status VirtualizationRuntime::authorize_execution(const Authority& auth) {
   Status status = impl.guard_store();
   if (status.ok()) status = impl.check_epoch(auth);
   if (status.ok()) status = impl.check_policy(auth);
+  if (status.ok()) status = impl.settle_expiry(auth);
   auto tenant = impl.resolve_tenant(auth);
   if (status.ok() && !tenant.ok()) status = tenant.status();
   auto record = impl.resolve_virtual(auth);
@@ -4844,19 +5192,8 @@ Result<IsolationExplanation> VirtualizationRuntime::explain_isolation(VirtualAcc
     }
   }
 
-  std::vector<IsolationRequirement> requirements = record.contract.required_isolation;
-  requirements.insert(requirements.end(), impl_->state.policy.required_isolation.begin(),
-                      impl_->state.policy.required_isolation.end());
-  std::sort(requirements.begin(), requirements.end(),
-            [](const IsolationRequirement& a, const IsolationRequirement& b) {
-              return static_cast<std::uint8_t>(a.dimension) < static_cast<std::uint8_t>(b.dimension);
-            });
-  requirements.erase(std::unique(requirements.begin(), requirements.end(),
-                                 [](const IsolationRequirement& a, const IsolationRequirement& b) {
-                                   return a.dimension == b.dimension;
-                                 }),
-                     requirements.end());
-  const IsolationEvaluation evaluation = evaluate_isolation(record.isolation, requirements);
+  const IsolationEvaluation evaluation =
+      evaluate_isolation(record.isolation, combined_isolation(record.contract, impl_->state.policy));
   explanation.unmet_requirements = evaluation.unmet;
   explanation.satisfies_policy = evaluation.satisfied;
   return explanation;
@@ -4892,9 +5229,9 @@ std::vector<Decision> VirtualizationRuntime::explain_decisions(VirtualAccelerato
   std::lock_guard<std::mutex> lock(impl_->mutex);
   std::vector<Decision> out;
   for (auto it = impl_->state.decisions.rbegin(); it != impl_->state.decisions.rend(); ++it) {
+    if (out.size() >= limit) break;
     if (it->virtual_id != id) continue;
     out.push_back(*it);
-    if (out.size() >= limit) break;
   }
   return out;
 }

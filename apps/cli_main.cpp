@@ -1,5 +1,6 @@
 // Accelerator Virtualization command line interface.
 // Copyright 2026 Summon Software Labs. Apache License 2.0.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,17 +33,84 @@ struct Command {
     const auto it = flags.find(key);
     return it == flags.end() ? fallback : it->second;
   }
+  // Every number and identity is checked before the coordinator is contacted
+  // (see check_flags), so these only read what is known to be well formed.
   std::uint64_t number(const std::string& key, std::uint64_t fallback = 0) const {
     const auto it = flags.find(key);
     if (it == flags.end()) return fallback;
-    return std::strtoull(it->second.c_str(), nullptr, 10);
+    return av::app::parse_number(it->second).value_or(fallback);
   }
   bool flag(const std::string& key) const { return has(key); }
 };
 
+// An identity is written as its typed text or as the number the commands print.
 template <class IdT>
 std::optional<IdT> parse_typed(const std::string& text) {
-  return IdT::parse(text);
+  if (auto id = IdT::parse(text); id.has_value()) return id;
+  const auto number = av::app::parse_number(text);
+  if (!number.has_value() || *number == 0) return std::nullopt;
+  return IdT::from_value(*number);
+}
+
+template <class IdT>
+std::uint64_t id_value(const Command& command, const std::string& key) {
+  return parse_typed<IdT>(command.get(key)).value_or(IdT{}).value();
+}
+
+// An unknown option or a value that is not one would otherwise be read as zero
+// or left out, and the command would act on something the operator never said.
+std::string check_flags(const Command& command) {
+  static const std::map<std::string, std::uint64_t> numbers = {
+      {"epoch", 0},
+      {"policy-generation", 0},
+      {"tenant-generation", 0},
+      {"virtual-generation", 0},
+      {"lease-generation", 0},
+      {"migration-generation", 0},
+      {"contract-id", 0},
+      {"contract-generation", 0},
+      {"memory-bytes", 0},
+      {"compute-share-milli", 0xFFFFFFFFull},
+      {"max-streams", 0xFFFFFFFFull},
+      {"max-concurrency", 0xFFFFFFFFull},
+      {"evidence-max-age-us", 0},
+      {"bytes", 0},
+      {"handle", 0},
+      {"count", 0xFFFFFFFFull},
+      {"limit", 0},
+  };
+  static const std::vector<std::string> texts = {"name",  "subject", "reason",       "backing",   "class",        "op",
+                                                 "handles", "all",   "transparency", "synthetic", "exclusive",
+                                                 "no-migration", "allow-oversubscription"};
+  for (const auto& entry : command.flags) {
+    const std::string& key = entry.first;
+    const std::string& value = entry.second;
+    bool valid = true;
+    if (const auto number = numbers.find(key); number != numbers.end()) {
+      valid = av::app::parse_number(value, number->second == 0 ? ~0ull : number->second).has_value();
+    } else if (key == "tenant" || key == "tenant-id") {
+      valid = parse_typed<av::TenantId>(value).has_value();
+    } else if (key == "virtual") {
+      valid = parse_typed<av::VirtualAcceleratorId>(value).has_value();
+    } else if (key == "lease") {
+      valid = parse_typed<av::LeaseId>(value).has_value();
+    } else if (key == "migration") {
+      valid = parse_typed<av::MigrationId>(value).has_value();
+    } else if (key == "synthetic") {
+      valid = value == "on" || value == "off";
+    } else if (std::find(texts.begin(), texts.end(), key) == texts.end()) {
+      return "unknown option --" + key;
+    }
+    if (!valid) return "--" + key + " does not accept '" + value + "'";
+  }
+  return {};
+}
+
+// What the operator presents in general goes with every request that changes
+// something, so a stale epoch or policy generation is really refused.
+void write_common(FieldWriter& fields, const Command& command, const av::ControlClient& client) {
+  fields.u64(av::kFieldEpoch, command.number("epoch", client.epoch().value()));
+  if (command.has("policy-generation")) fields.u64(av::kFieldPolicyGeneration, command.number("policy-generation"));
 }
 
 int fail_usage(const std::string& detail) {
@@ -63,6 +131,8 @@ av::Authority authority_from(const Command& command, const av::ControlClient& cl
   if (!authority.policy_generation->valid()) authority.policy_generation.reset();
   if (command.has("tenant")) {
     if (auto id = parse_typed<av::TenantId>(command.get("tenant")); id.has_value()) authority.tenant = *id;
+  } else if (command.has("tenant-id")) {
+    if (auto id = parse_typed<av::TenantId>(command.get("tenant-id")); id.has_value()) authority.tenant = *id;
   }
   if (command.has("tenant-generation")) {
     authority.tenant_generation = av::TenantGeneration::from_value(command.number("tenant-generation"));
@@ -152,6 +222,7 @@ int cmd_policy_set(av::ControlClient& client, const Command& command) {
   if (command.has("evidence-max-age-us")) policy.evidence_max_age_micros = command.number("evidence-max-age-us");
   policy.normalize();
   FieldWriter update;
+  write_common(update, command, client);
   const std::vector<Byte> encoded = av::encode_policy_blob(policy);
   update.bytes(av::kFieldPolicyBlob, ByteSpan{encoded.data(), encoded.size()});
   auto response = client.call(av::MessageType::SetPolicy, update);
@@ -163,6 +234,7 @@ int cmd_policy_set(av::ControlClient& client, const Command& command) {
 
 int cmd_tenant_create(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.str(av::kFieldTenantName, command.get("name"));
   fields.str(av::kFieldExternalSubject, command.get("subject"));
   auto response = client.call(av::MessageType::CreateTenant, fields);
@@ -193,6 +265,7 @@ int cmd_tenant_list(av::ControlClient& client) {
 int cmd_tenant_fence(av::ControlClient& client, const Command& command) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldTenantId, authority.tenant.value_or(av::TenantId{}).value());
   fields.u64(av::kFieldTenantGeneration, authority.tenant_generation.value_or(av::TenantGeneration{}).value());
   fields.str(av::kFieldReason, command.get("reason", "fenced by operator"));
@@ -203,8 +276,9 @@ int cmd_tenant_fence(av::ControlClient& client, const Command& command) {
 int cmd_virtual_create(av::ControlClient& client, const Command& command) {
   av::ResourceContract contract = contract_from(command);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.str(av::kFieldVirtualName, command.get("name"));
-  fields.u64(av::kFieldTenantId, command.number("tenant-id"));
+  fields.u64(av::kFieldTenantId, id_value<av::TenantId>(command, "tenant-id"));
   fields.u64(av::kFieldTenantGeneration, command.number("tenant-generation"));
   const std::vector<Byte> blob = av::encode_contract_blob(contract);
   fields.bytes(av::kFieldContractBlob, ByteSpan{blob.data(), blob.size()});
@@ -218,7 +292,7 @@ int cmd_virtual_create(av::ControlClient& client, const Command& command) {
 
 int cmd_virtual_list(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  if (!command.flag("all")) fields.u64(av::kFieldTenantId, command.number("tenant-id", 0));
+  if (!command.flag("all")) fields.u64(av::kFieldTenantId, id_value<av::TenantId>(command, "tenant-id"));
   auto response = client.call(av::MessageType::ListVirtual, fields);
   if (!response.ok()) return fail_status(response.status());
   std::size_t count = 0;
@@ -242,8 +316,8 @@ int cmd_virtual_list(av::ControlClient& client, const Command& command) {
 
 int cmd_virtual_show(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
-  fields.u64(av::kFieldLeaseId, command.number("lease"));
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
+  fields.u64(av::kFieldLeaseId, id_value<av::LeaseId>(command, "lease"));
   auto response = client.call(av::MessageType::Query, fields);
   if (!response.ok()) return fail_status(response.status());
   auto blob = response->bytes(av::kFieldViewBlob);
@@ -257,6 +331,7 @@ int cmd_virtual_show(av::ControlClient& client, const Command& command) {
 int cmd_virtual_command(av::ControlClient& client, const Command& command, av::MessageType type) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -273,7 +348,7 @@ int cmd_virtual_command(av::ControlClient& client, const Command& command, av::M
 
 int cmd_contract_show(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
   auto response = client.call(av::MessageType::ContractShow, fields);
   if (!response.ok()) return fail_status(response.status());
   auto blob = response->bytes(av::kFieldContractBlob);
@@ -290,10 +365,12 @@ int cmd_contract_update(av::ControlClient& client, const Command& command) {
   av::ResourceContract contract = contract_from(command);
   contract.id = av::ResourceContractId::from_value(command.number("contract-id"));
   contract.generation = av::ResourceContractGeneration::from_value(command.number("contract-generation"));
+  const auto authority = authority_from(command, client);
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
+  write_common(fields, command, client);
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
   fields.u64(av::kFieldVirtualGeneration, command.number("virtual-generation"));
-  fields.u64(av::kFieldTenantId, command.number("tenant-id"));
+  fields.u64(av::kFieldTenantId, authority.tenant.value_or(av::TenantId{}).value());
   fields.u64(av::kFieldTenantGeneration, command.number("tenant-generation"));
   const std::vector<Byte> blob = av::encode_contract_blob(contract);
   fields.bytes(av::kFieldContractBlob, ByteSpan{blob.data(), blob.size()});
@@ -303,7 +380,7 @@ int cmd_contract_update(av::ControlClient& client, const Command& command) {
 
 int cmd_capability_show(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
   auto response = client.call(av::MessageType::CapabilityShow, fields);
   if (!response.ok()) return fail_status(response.status());
   auto blob = response->bytes(av::kFieldProjectionBlob);
@@ -373,6 +450,7 @@ int cmd_physical_list(av::ControlClient& client) {
 int cmd_backing_assign(av::ControlClient& client, const Command& command, bool replacing) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -396,6 +474,7 @@ int cmd_backing_assign(av::ControlClient& client, const Command& command, bool r
 int cmd_attach(av::ControlClient& client, const Command& command) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -414,6 +493,7 @@ int cmd_attach(av::ControlClient& client, const Command& command) {
 int cmd_lease_command(av::ControlClient& client, const Command& command, av::MessageType type) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -435,7 +515,7 @@ int cmd_lease_command(av::ControlClient& client, const Command& command, av::Mes
 
 int cmd_isolation_explain(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
   auto response = client.call(av::MessageType::IsolationExplain, fields);
   if (!response.ok()) return fail_status(response.status());
   auto blob = response->bytes(av::kFieldIsolationBlob);
@@ -448,7 +528,7 @@ int cmd_isolation_explain(av::ControlClient& client, const Command& command) {
 
 int cmd_migration_explain(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
   auto response = client.call(av::MessageType::MigrationExplain, fields);
   if (!response.ok()) return fail_status(response.status());
   auto blob = response->bytes(av::kFieldMigrationBlob);
@@ -462,6 +542,7 @@ int cmd_migration_explain(av::ControlClient& client, const Command& command) {
 int cmd_migration_plan(av::ControlClient& client, const Command& command) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -486,6 +567,7 @@ int cmd_migration_plan(av::ControlClient& client, const Command& command) {
 int cmd_migration_phase(av::ControlClient& client, const Command& command, av::MessageType type) {
   auto authority = authority_from(command, client);
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -532,7 +614,7 @@ int cmd_accounting(av::ControlClient& client) {
 
 int cmd_decisions(av::ControlClient& client, const Command& command) {
   FieldWriter fields;
-  fields.u64(av::kFieldVirtualId, command.number("virtual"));
+  fields.u64(av::kFieldVirtualId, id_value<av::VirtualAcceleratorId>(command, "virtual"));
   fields.u64(av::kFieldLimit, command.number("limit", 16));
   auto response = client.call(av::MessageType::ExplainDecisions, fields);
   if (!response.ok()) return fail_status(response.status());
@@ -560,8 +642,8 @@ int cmd_execute(av::ControlClient& client, const Command& command) {
   auto op = av::parse_execution_op(command.get("op", "info"));
   if (!op.has_value()) return fail_usage("unknown execution operation");
   FieldWriter fields;
+  write_common(fields, command, client);
   fields.u64(av::kFieldOp, static_cast<std::uint64_t>(*op));
-  fields.u64(av::kFieldEpoch, authority.epoch.value_or(client.epoch()).value());
   fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
   fields.u64(av::kFieldVirtualGeneration,
              authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -577,7 +659,11 @@ int cmd_execute(av::ControlClient& client, const Command& command) {
     std::string current;
     for (char c : command.get("handles") + ",") {
       if (c == ',') {
-        if (!current.empty()) handles.push_back(std::strtoull(current.c_str(), nullptr, 10));
+        if (!current.empty()) {
+          const auto handle = av::app::parse_number(current);
+          if (!handle.has_value()) return fail_usage("--handles expects numbers separated by commas");
+          handles.push_back(*handle);
+        }
         current.clear();
       } else {
         current.push_back(c);
@@ -611,8 +697,8 @@ int cmd_cuda_proof(av::ControlClient& client, const Command& command) {
                   const std::vector<std::uint64_t>& handles, const std::vector<std::uint8_t>& data)
       -> av::Result<FieldReader> {
     FieldWriter fields;
+    write_common(fields, command, client);
     fields.u64(av::kFieldOp, static_cast<std::uint64_t>(op));
-    fields.u64(av::kFieldEpoch, authority.epoch.value_or(client.epoch()).value());
     fields.u64(av::kFieldVirtualId, authority.virtual_id.value_or(av::VirtualAcceleratorId{}).value());
     fields.u64(av::kFieldVirtualGeneration,
                authority.virtual_generation.value_or(av::VirtualAcceleratorGeneration{}).value());
@@ -652,7 +738,28 @@ int cmd_cuda_proof(av::ControlClient& client, const Command& command) {
                 static_cast<unsigned long long>(handle));
     return true;
   };
-  if (!allocate(handle_a, "a") || !allocate(handle_b, "b") || !allocate(handle_c, "c")) return 1;
+  // The proof leaves the budget as it found it, whichever step ends it.
+  auto release = [&]() {
+    bool released = true;
+    for (std::vector<std::uint64_t>* slot : {&handle_a, &handle_b, &handle_c}) {
+      if (slot->empty()) continue;
+      auto response = call(av::ExecutionOp::Free, slot->front(), 0, {}, {});
+      if (!response.ok()) {
+        std::printf("cuda_proof release_failed handle=%llu code=%s\n", static_cast<unsigned long long>(slot->front()),
+                    std::string(av::code_name(response.status().code())).c_str());
+        released = false;
+      } else {
+        std::printf("cuda_proof released handle=%llu\n", static_cast<unsigned long long>(slot->front()));
+      }
+      slot->clear();
+    }
+    return released;
+  };
+  auto abandon = [&](int code) {
+    release();
+    return code;
+  };
+  if (!allocate(handle_a, "a") || !allocate(handle_b, "b") || !allocate(handle_c, "c")) return abandon(1);
 
   std::vector<std::uint8_t> host_a(bytes);
   std::vector<std::uint8_t> host_b(bytes);
@@ -664,27 +771,45 @@ int cmd_cuda_proof(av::ControlClient& client, const Command& command) {
   }
   std::printf("cuda_proof host_pattern a[i]=i b[i]=2i\n");
 
+  // One frame carries less than one large buffer, so transfers go in pieces.
+  // The size field of a transfer is its offset inside the allocation.
+  constexpr std::size_t kPiece = 512u * 1024u;
   auto upload = [&](std::uint64_t handle, const std::vector<std::uint8_t>& data, const char* label) {
-    auto response = call(av::ExecutionOp::Upload, handle, 0, {}, data);
-    if (!response.ok()) {
-      std::printf("cuda_proof upload_failed buffer=%s code=%s\n", label,
-                  std::string(av::code_name(response.status().code())).c_str());
-      return false;
+    for (std::size_t offset = 0; offset < data.size(); offset += kPiece) {
+      const auto begin = data.begin() + static_cast<std::ptrdiff_t>(offset);
+      const std::vector<std::uint8_t> piece(
+          begin, begin + static_cast<std::ptrdiff_t>(std::min(kPiece, data.size() - offset)));
+      auto response = call(av::ExecutionOp::Upload, handle, offset, {}, piece);
+      if (!response.ok()) {
+        std::printf("cuda_proof upload_failed buffer=%s code=%s\n", label,
+                    std::string(av::code_name(response.status().code())).c_str());
+        return false;
+      }
     }
     std::printf("cuda_proof uploaded buffer=%s bytes=%llu\n", label,
                 static_cast<unsigned long long>(data.size()));
     return true;
   };
-  if (!upload(handle_a[0], host_a, "a") || !upload(handle_b[0], host_b, "b")) return 1;
+  if (!upload(handle_a[0], host_a, "a") || !upload(handle_b[0], host_b, "b")) return abandon(1);
 
   std::vector<std::uint64_t> operands = {handle_a[0], handle_b[0], handle_c[0]};
   auto kernel = call(av::ExecutionOp::KernelVectorAdd, 0, 0, operands, {});
-  if (!kernel.ok()) return fail_status(kernel.status());
+  if (!kernel.ok()) return abandon(fail_status(kernel.status()));
   std::printf("cuda_proof kernel_executed vector_add elements=%u\n", count);
 
-  std::vector<std::uint8_t> host_c(bytes);
-  auto download = call(av::ExecutionOp::Download, handle_c[0], 0, {}, host_c);
-  if (!download.ok()) return fail_status(download.status());
+  std::vector<std::uint8_t> host_c;
+  host_c.reserve(bytes);
+  while (host_c.size() < bytes) {
+    const std::vector<std::uint8_t> window(std::min<std::size_t>(kPiece, bytes - host_c.size()));
+    auto download = call(av::ExecutionOp::Download, handle_c[0], host_c.size(), {}, window);
+    if (!download.ok()) return abandon(fail_status(download.status()));
+    const auto piece = download->bytes(av::kFieldData);
+    if (!piece.has_value() || piece->size() != window.size()) {
+      return abandon(fail_status(Status(StatusCode::ProtocolViolation, "the download did not return the bytes asked for")));
+    }
+    const std::vector<std::uint8_t> received = av::to_byte_values(*piece);
+    host_c.insert(host_c.end(), received.begin(), received.end());
+  }
   const auto* floats_c = reinterpret_cast<const float*>(host_c.data());
   std::uint64_t mismatches = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -693,11 +818,7 @@ int cmd_cuda_proof(av::ControlClient& client, const Command& command) {
   }
   std::printf("cuda_proof parity mismatches=%llu of %u\n", static_cast<unsigned long long>(mismatches), count);
 
-  for (std::uint64_t handle : {handle_a[0], handle_b[0], handle_c[0]}) {
-    auto response = call(av::ExecutionOp::Free, handle, bytes, {}, {});
-    if (!response.ok()) return fail_status(response.status());
-    std::printf("cuda_proof released handle=%llu\n", static_cast<unsigned long long>(handle));
-  }
+  if (!release()) return 1;
   auto after = call(av::ExecutionOp::DeviceInfo, 0, 0, {}, {});
   if (after.ok()) {
     std::printf("cuda_proof device_info_after total=%llu free=%llu\n",
@@ -715,7 +836,8 @@ void print_usage() {
       "Global: --coordinator HOST:PORT [--name NAME]\n"
       "\n"
       "  version\n"
-      "  policy show | policy set [--transparency MODE] [--synthetic on|off]\n"
+      "  policy show\n"
+      "  policy set [--transparency MODE] [--synthetic on|off] [--evidence-max-age-us N]\n"
       "  tenant create --name N [--subject S]\n"
       "  tenant list\n"
       "  tenant fence --tenant ID --tenant-generation G [--reason R]\n"
@@ -759,10 +881,9 @@ int main(int argc, char** argv) {
     const std::string arg = argv[i];
     if (arg == "--coordinator" && i + 1 < argc) {
       const std::string endpoint = argv[++i];
-      const std::size_t colon = endpoint.rfind(':');
-      if (colon == std::string::npos) return fail_usage("--coordinator expects HOST:PORT");
-      client_options.host = endpoint.substr(0, colon);
-      client_options.port = static_cast<std::uint16_t>(std::strtoul(endpoint.c_str() + colon + 1, nullptr, 10));
+      if (!av::app::parse_endpoint(endpoint, client_options.host, client_options.port)) {
+        return fail_usage("--coordinator expects HOST:PORT, not '" + endpoint + "'");
+      }
     } else if (arg == "--client-name" && i + 1 < argc) {
       // Deliberately not --name: command subcommands use --name for their own
       // resource name.
@@ -798,6 +919,8 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (const std::string problem = check_flags(command); !problem.empty()) return fail_usage(problem);
+
   client_options.role = av::Role::Client;
   auto client_result = av::ControlClient::connect(client_options);
   if (!client_result.ok()) {
@@ -808,7 +931,10 @@ int main(int argc, char** argv) {
   const std::string verb = words[0];
   const std::string noun = words.size() > 1 ? words[1] : std::string{};
 
-  if (verb == "policy") return noun == "show" ? cmd_policy_show(client) : cmd_policy_set(client, command);
+  if (verb == "policy") {
+    if (noun == "show") return cmd_policy_show(client);
+    if (noun == "set") return cmd_policy_set(client, command);
+  }
   if (verb == "tenant") {
     if (noun == "create") return cmd_tenant_create(client, command);
     if (noun == "list") return cmd_tenant_list(client);
@@ -860,6 +986,7 @@ int main(int argc, char** argv) {
   if (verb == "accounting") return cmd_accounting(client);
   if (verb == "shutdown") {
     FieldWriter fields;
+    write_common(fields, command, client);
     auto response = client.call(av::MessageType::Shutdown, fields);
     if (!response.ok()) return fail_status(response.status());
     std::printf("shutdown=accepted\n");

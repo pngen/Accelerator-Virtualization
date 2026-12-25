@@ -30,9 +30,11 @@ endforeach()
 if(TARGET av_cuda)
   target_link_libraries(av_test_cuda_hardware PRIVATE av_cuda)
   target_compile_definitions(av_test_cuda_hardware PRIVATE AV_WITH_CUDA=1)
+  # The agent this suite starts has the CUDA backend only in such a build.
+  target_compile_definitions(av_test_multiprocess PRIVATE AV_WITH_CUDA=1)
 endif()
 
 # The multiprocess suite drives the real applications, so they must be built.
 if(TARGET av_coordinator)
-  add_dependencies(av_test_multiprocess av_coordinator av_agent)
+  add_dependencies(av_test_multiprocess av_coordinator av_agent av_cli)
 endif()

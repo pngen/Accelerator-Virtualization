@@ -50,12 +50,6 @@ int main(int argc, char** argv) {
   av::ControlClient client = connected.take();
   say("connected to " + client.peer() + " epoch " + client.epoch().str());
 
-  auto call = [&client](av::MessageType type, const av::FieldWriter& fields) {
-    auto response = client.call(type, fields);
-    if (!response.ok()) return std::make_pair(false, response.status().to_string());
-    return std::make_pair(true, std::string{});
-  };
-
   av::FieldWriter create_tenant;
   create_tenant.str(av::kFieldTenantName, "control-plane-tenant");
   auto tenant = client.call(av::MessageType::CreateTenant, create_tenant);

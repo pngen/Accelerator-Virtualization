@@ -14,8 +14,6 @@
 namespace av {
 namespace {
 
-constexpr std::size_t kMaxListItems = 65536;
-
 template <class T, class Fn>
 void encode_list(Encoder& out, const std::vector<T>& items, Fn encode_item) {
   out.u32(static_cast<std::uint32_t>(items.size()));
@@ -65,21 +63,12 @@ void encode_strong_id(Encoder& out, const IdT& id) {
 
 Result<std::uint64_t> decode_raw_id(Decoder& in) { return in.u64(); }
 
-bool valid_provenance(Provenance value) { return value <= Provenance::Unsupported; }
 bool valid_multiplexing(MultiplexingMode value) { return value <= MultiplexingMode::Synthetic; }
 bool valid_backing_class(BackingClass value) { return value <= BackingClass::SyntheticMigratable; }
-bool valid_isolation_class(IsolationClass value) { return value <= IsolationClass::Synthetic; }
 bool valid_migration_class(MigrationClass value) { return value <= MigrationClass::LiveStateTransfer; }
-bool valid_lifecycle(VirtualLifecycleState value) { return value <= VirtualLifecycleState::Retired; }
-bool valid_lease_state(LeaseState value) { return value <= LeaseState::Superseded; }
-bool valid_assignment_state(AssignmentState value) { return value <= AssignmentState::Failed; }
-bool valid_migration_state(MigrationState value) { return value <= MigrationState::Failed; }
 bool valid_isolation_dimension(IsolationDimension value) { return value <= IsolationDimension::TenantState; }
 bool valid_isolation_state(IsolationState value) { return value <= IsolationState::Isolated; }
-bool valid_capability_key(CapabilityKey value) { return value <= CapabilityKey::VendorVisible; }
 bool valid_capability_verdict(CapabilityVerdict value) { return value <= CapabilityVerdict::Constrained; }
-bool valid_audit_kind(AuditKind value) { return value <= AuditKind::Persistence; }
-bool valid_evidence_kind(EvidenceKind value) { return value <= EvidenceKind::RecoveryRevalidation; }
 bool valid_transparency(BackingTransparency value) { return value <= BackingTransparency::Full; }
 bool valid_sharing(TenantSharingPolicy value) { return value <= TenantSharingPolicy::Shared; }
 bool valid_recovery(RecoveryBehavior value) { return value <= RecoveryBehavior::Optimistic; }

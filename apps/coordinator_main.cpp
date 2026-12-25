@@ -5,14 +5,18 @@
 // work itself: it validates authority, mutates and persists durable state, and
 // routes device operations to the agent that owns the backing device.
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -53,7 +57,8 @@ struct Options {
   std::string transparency{};
   std::uint32_t max_connections{64};
   bool allow_synthetic{true};
-  std::uint64_t evidence_max_age_micros{0};
+  std::optional<std::uint64_t> evidence_max_age_micros{};
+  bool help{false};
 };
 
 void print_usage() {
@@ -85,12 +90,17 @@ bool parse_options(int argc, char** argv, Options& options) {
     };
     auto next_u64 = [&](std::uint64_t& out) {
       if (i + 1 >= argc) return false;
-      out = std::strtoull(argv[++i], nullptr, 10);
+      const auto value = av::app::parse_number(argv[++i]);
+      if (!value.has_value()) {
+        std::fprintf(stderr, "av_coordinator: %s expects a number, not '%s'\n", arg.c_str(), argv[i]);
+        return false;
+      }
+      out = *value;
       return true;
     };
     if (arg == "--help" || arg == "-h") {
-      print_usage();
-      return false;
+      options.help = true;
+      return true;
     }
     if (arg == "--bind") {
       if (!next(options.bind)) return false;
@@ -112,8 +122,17 @@ bool parse_options(int argc, char** argv, Options& options) {
       options.deferred_threshold = static_cast<std::size_t>(value);
     } else if (arg == "--torn-tail") {
       if (!next(options.torn_tail)) return false;
+      if (options.torn_tail != "reject" && options.torn_tail != "discard") {
+        std::fprintf(stderr, "av_coordinator: --torn-tail expects reject or discard, not '%s'\n",
+                     options.torn_tail.c_str());
+        return false;
+      }
     } else if (arg == "--transparency") {
       if (!next(options.transparency)) return false;
+      if (!av::parse_transparency(options.transparency).has_value()) {
+        std::fprintf(stderr, "av_coordinator: unknown transparency mode '%s'\n", options.transparency.c_str());
+        return false;
+      }
     } else if (arg == "--max-connections") {
       std::uint64_t value = 0;
       if (!next_u64(value) || value == 0 || value > 4096) return false;
@@ -121,7 +140,9 @@ bool parse_options(int argc, char** argv, Options& options) {
     } else if (arg == "--no-synthetic") {
       options.allow_synthetic = false;
     } else if (arg == "--evidence-max-age-us") {
-      if (!next_u64(options.evidence_max_age_micros)) return false;
+      std::uint64_t value = 0;
+      if (!next_u64(value)) return false;
+      options.evidence_max_age_micros = value;
     } else {
       std::fprintf(stderr, "av_coordinator: unrecognised argument '%s'\n", argv[i]);
       return false;
@@ -166,11 +187,14 @@ class AgentLink {
     const std::uint64_t identity = next_request_.fetch_add(1);
     auto promise = std::make_shared<std::promise<Response>>();
     std::future<Response> future = promise->get_future();
+    const std::vector<Byte> payload = fields.take();
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      // fail_all() marks the link dead before it settles what is pending, so a
+      // request is either settled there or refused here.
+      if (!alive_.load()) return Response::failure(StatusCode::ConnectionLost, "the agent link is closed");
       pending_[identity] = promise;
     }
-    const std::vector<Byte> payload = fields.take();
     const Status sent = channel_.send(static_cast<std::uint16_t>(type), av::RequestId::from_value(identity),
                                       ByteSpan{payload.data(), payload.size()}, av::kFlagAgentDirected);
     if (!sent.ok()) {
@@ -178,7 +202,9 @@ class AgentLink {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_.erase(identity);
       }
-      alive_.store(false);
+      // A request that is too large for one frame is no reason to give up the
+      // agent; every other failure means the channel is gone.
+      if (!channel_.open()) alive_.store(false);
       return Response::failure(sent);
     }
     future.wait();
@@ -222,7 +248,14 @@ class AgentLink {
   std::map<av::PhysicalDeviceId, std::string> devices_{};
 };
 
-class AgentLink;
+// A device allocation made for a virtual accelerator.
+struct OwnedAllocation {
+  av::VirtualAcceleratorId owner{};
+  std::uint64_t bytes{0};
+};
+
+// Agent boot, physical device and handle.
+using HandleKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
 
 struct Server {
   // Stops accepting work and unblocks every connection thread, so shutdown
@@ -242,10 +275,10 @@ struct Server {
   // coordinator records which virtual accelerator allocated each handle,
   // keyed by agent boot, physical device and handle.
   std::mutex handles_mutex;
-  std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, av::VirtualAcceleratorId> handle_owners;
+  std::map<HandleKey, OwnedAllocation> handle_owners;
   std::atomic<bool> stopping{false};
-  std::atomic<bool> shutdown_requested{false};
   std::atomic<std::uint32_t> connections{0};
+  std::atomic<std::uint32_t> refusals{0};
   std::atomic<std::uint64_t> next_session{1};
   std::uint16_t port{0};
   av::Listener* listener{nullptr};
@@ -305,17 +338,78 @@ Response blobs_response(const std::vector<std::vector<Byte>>& items) {
   return av::app::blob_response(writer);
 }
 
+// The agent that presented the device last. An older connection that presented
+// the same device before has been superseded, even while it is still open.
 std::shared_ptr<AgentLink> find_agent_for(Server& server, av::PhysicalDeviceId device) {
+  const auto record = server.runtime->get_physical(device);
+  if (!record.ok()) return nullptr;
   std::lock_guard<std::mutex> lock(server.agents_mutex);
-  for (const auto& entry : server.agents) {
-    if (entry.second->owns(device)) return entry.second;
+  const auto it = server.agents.find(record->agent);
+  if (it == server.agents.end() || it->second->boot() != record->boot || !it->second->owns(device)) return nullptr;
+  return it->second;
+}
+
+// Frees the device allocations a virtual accelerator left on a device it is no
+// longer bound to, and returns them to its budget. No lease can reach them any
+// more, so nobody else could.
+void free_left_behind(Server& server, av::VirtualAcceleratorId id) {
+  auto& runtime = *server.runtime;
+  const auto record = runtime.raw_virtual(id);
+  if (!record.ok()) return;
+  std::vector<std::pair<HandleKey, OwnedAllocation>> left;
+  {
+    std::lock_guard<std::mutex> lock(server.handles_mutex);
+    for (auto it = server.handle_owners.begin(); it != server.handle_owners.end();) {
+      const bool reachable = record->backing.valid() && std::get<1>(it->first) == record->physical.value();
+      if (it->second.owner != id || reachable) {
+        ++it;
+        continue;
+      }
+      left.emplace_back(it->first, it->second);
+      it = server.handle_owners.erase(it);
+    }
   }
-  return nullptr;
+  for (const auto& entry : left) {
+    std::shared_ptr<AgentLink> link;
+    {
+      std::lock_guard<std::mutex> lock(server.agents_mutex);
+      for (const auto& agent : server.agents) {
+        if (agent.second->boot().value() == std::get<0>(entry.first)) link = agent.second;
+      }
+    }
+    if (link != nullptr) {
+      const av::PhysicalDeviceId device = av::PhysicalDeviceId::from_value(std::get<1>(entry.first));
+      FieldWriter fields;
+      fields.u64(av::kFieldOp, static_cast<std::uint64_t>(av::ExecutionOp::Free));
+      fields.str(av::kFieldStableKey, link->stable_key_for(device));
+      fields.u64(av::kFieldPhysicalId, device.value());
+      fields.u64(av::kFieldHandle, std::get<2>(entry.first));
+      const Response ignored = link->request(av::MessageType::AgentExecute, fields);
+      (void)ignored;
+    }
+    const auto current = runtime.raw_virtual(id);
+    if (!current.ok()) return;
+    av::Authority authority = runtime.current_authority();
+    authority.tenant = current->owner;
+    authority.tenant_generation = current->owner_generation;
+    authority.virtual_id = id;
+    const Status ignored = runtime.release_allocation(authority, entry.second.bytes);
+    (void)ignored;
+  }
+}
+
+// Allocations that ended with their device or with the agent that made them.
+template <class Predicate>
+void forget_handles(Server& server, Predicate gone) {
+  std::lock_guard<std::mutex> lock(server.handles_mutex);
+  for (auto it = server.handle_owners.begin(); it != server.handle_owners.end();) {
+    it = gone(it->first) ? server.handle_owners.erase(it) : std::next(it);
+  }
 }
 
 // ---- agent-originated requests ------------------------------------------
 
-Response handle_agent_request(Server& server, const FieldReader& reader, av::MessageType type,
+Response handle_agent_request(Server& server, AgentLink& link, const FieldReader& reader, av::MessageType type,
                               av::RequestId request, std::uint64_t session) {
   auto& runtime = *server.runtime;
   switch (type) {
@@ -333,17 +427,17 @@ Response handle_agent_request(Server& server, const FieldReader& reader, av::Mes
       if (!boot.ok()) return Response::failure(boot.status());
       const av::AgentId id = av::AgentId::from_value(*agent_id);
       const av::AgentBootId boot_id = av::AgentBootId::from_value(*boot);
+      if (id != link.id() || boot_id != link.boot()) {
+        return Response::failure(StatusCode::StaleAgentBoot,
+                                 "an agent can only present devices under its own identity and boot");
+      }
 
       av::Authority authority = runtime.current_authority();
       authority.request = request;
       authority.session = session;
       auto record = runtime.register_physical(authority, id, boot_id, descriptor.value());
       if (!record.ok()) return Response::failure(record.status());
-      {
-        std::lock_guard<std::mutex> lock(server.agents_mutex);
-        const auto it = server.agents.find(id);
-        if (it != server.agents.end()) it->second->note_device(record->id, descriptor->stable_key);
-      }
+      link.note_device(record->id, descriptor->stable_key);
       FieldWriter writer;
       const std::vector<Byte> blob = av::encode_physical_record(record.value());
       writer.bytes(av::kFieldPhysicalBlob, ByteSpan{blob.data(), blob.size()});
@@ -359,9 +453,16 @@ Response handle_agent_request(Server& server, const FieldReader& reader, av::Mes
       if (!generation.ok()) return Response::failure(generation.status());
       std::string reason = "physical device is no longer present";
       if (auto value = reader.str(av::kFieldReason); value.has_value()) reason = *value;
-      const Status status = runtime.physical_lost(av::PhysicalDeviceId::from_value(*id),
-                                                  av::PhysicalDeviceGeneration::from_value(*generation), reason);
+      const av::PhysicalDeviceId device = av::PhysicalDeviceId::from_value(*id);
+      const auto known = runtime.get_physical(device);
+      if (!known.ok()) return Response::failure(known.status());
+      if (known->agent != link.id() || known->boot != link.boot()) {
+        return Response::failure(StatusCode::NotAuthorized,
+                                 "physical device " + device.str() + " was presented by another agent");
+      }
+      const Status status = runtime.physical_lost(device, av::PhysicalDeviceGeneration::from_value(*generation), reason);
       if (!status.ok()) return Response::failure(status);
+      forget_handles(server, [&device](const HandleKey& key) { return std::get<1>(key) == device.value(); });
       FieldWriter writer;
       return ok_epoch(server, writer);
     }
@@ -399,6 +500,10 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
   if (!virtual_id.ok()) return Response::failure(virtual_id.status());
   const av::VirtualAcceleratorId target = av::VirtualAcceleratorId::from_value(*virtual_id);
 
+  const std::uint64_t count = reader.u64(av::kFieldCount).value_or(0);
+  if (count > std::numeric_limits<std::uint32_t>::max()) {
+    return Response::failure(StatusCode::InvalidArgument, "the element count is outside the supported range");
+  }
   auto record = runtime.raw_virtual(target);
   if (!record.ok()) return Response::failure(record.status());
   if (!record->physical.valid()) {
@@ -407,7 +512,6 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
 
   const std::uint64_t bytes = reader.u64(av::kFieldBytes).value_or(0);
   const std::uint64_t handle = reader.u64(av::kFieldHandle).value_or(0);
-  const std::uint64_t count = reader.u64(av::kFieldCount).value_or(0);
   std::vector<std::uint64_t> handles;
   if (auto values = reader.list_u64(av::kFieldHandles); values.has_value()) handles = *values;
   std::vector<std::uint8_t> data;
@@ -435,14 +539,17 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
     if (!authorised.ok()) return Response::failure(authorised);
   }
 
-  const std::shared_ptr<AgentLink> link = find_agent_for(server, record->physical);
+  // The authority was checked against the present binding, so the device is
+  // taken from the present binding too.
+  record = runtime.raw_virtual(target);
+  const std::shared_ptr<AgentLink> link =
+      record.ok() && record->backing.valid() ? find_agent_for(server, record->physical) : nullptr;
   if (link == nullptr || !link->alive()) {
     if (reserved) {
       const Status ignored = runtime.release_allocation(authority, bytes);
       (void)ignored;
     }
-    return Response::failure(StatusCode::BackingUnavailable,
-                             "no live agent owns physical device " + record->physical.str());
+    return Response::failure(StatusCode::BackingUnavailable, "no live agent owns the backing device of " + target.str());
   }
 
   // An operation may name only device allocations that this virtual
@@ -458,7 +565,7 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
     for (std::uint64_t value : named) {
       const auto owner =
           server.handle_owners.find(std::make_tuple(link->boot().value(), record->physical.value(), value));
-      if (owner == server.handle_owners.end() || owner->second != target) {
+      if (owner == server.handle_owners.end() || owner->second.owner != target) {
         return Response::failure(StatusCode::NotAuthorized, "device allocation handle " + std::to_string(value) +
                                                                 " does not belong to virtual accelerator " +
                                                                 target.str());
@@ -494,9 +601,22 @@ Response execute_request(Server& server, const FieldReader& reader, av::RequestI
   }
 
   if (op == av::ExecutionOp::Allocate) {
-    if (auto value = agent_fields->u64(av::kFieldHandle); value.has_value() && *value != 0) {
+    const std::uint64_t made = agent_fields->u64(av::kFieldHandle).value_or(0);
+    if (made == 0) {
+      const Status ignored = runtime.release_allocation(authority, bytes);
+      (void)ignored;
+      return Response::failure(StatusCode::Internal, "the agent reported an allocation without a handle");
+    }
+    {
       std::lock_guard<std::mutex> lock(server.handles_mutex);
-      server.handle_owners[std::make_tuple(link->boot().value(), record->physical.value(), *value)] = target;
+      server.handle_owners[std::make_tuple(link->boot().value(), record->physical.value(), made)] =
+          OwnedAllocation{target, bytes};
+    }
+    // The binding may have moved while the agent was allocating.
+    const auto after = runtime.raw_virtual(target);
+    if (!after.ok() || !after->backing.valid() || after->physical != record->physical) {
+      free_left_behind(server, target);
+      return Response::failure(StatusCode::StaleBacking, "the binding changed while the allocation was made");
     }
   }
   if (op == av::ExecutionOp::KernelVectorAdd) {
@@ -639,6 +759,7 @@ Response handle_client_request(Server& server, const FieldReader& reader, av::Me
       auto assigned = replacing ? runtime.replace_backing(authority, av::BackingId::from_value(*backing), reason)
                                 : runtime.assign_backing(authority, av::BackingId::from_value(*backing), reason);
       if (!assigned.ok()) return Response::failure(assigned.status());
+      if (replacing) free_left_behind(server, assigned->virtual_id);
       FieldWriter writer;
       writer.u64(av::kFieldBackingId, assigned->backing.value());
       writer.u64(av::kFieldBackingGeneration, assigned->backing_generation.value());
@@ -681,6 +802,9 @@ Response handle_client_request(Server& server, const FieldReader& reader, av::Me
           break;
       }
       if (!outcome.ok()) return Response::failure(outcome.status());
+      if (type == av::MessageType::SuspendVirtual || type == av::MessageType::RetireVirtual) {
+        free_left_behind(server, outcome->id);
+      }
       FieldWriter writer;
       const std::vector<Byte> blob = av::encode_virtual_record(outcome.value());
       writer.bytes(av::kFieldVirtualBlob, ByteSpan{blob.data(), blob.size()});
@@ -869,6 +993,7 @@ Response handle_client_request(Server& server, const FieldReader& reader, av::Me
           break;
       }
       if (!outcome.ok()) return Response::failure(outcome.status());
+      if (type == av::MessageType::MigrationCommit) free_left_behind(server, outcome->plan.virtual_id);
       FieldWriter writer;
       const std::vector<Byte> blob = av::encode_migration_record(outcome.value());
       writer.bytes(av::kFieldMigrationBlob, ByteSpan{blob.data(), blob.size()});
@@ -908,7 +1033,6 @@ Response handle_client_request(Server& server, const FieldReader& reader, av::Me
       FieldWriter writer;
       writer.boolean(av::kFieldShutdown, true);
       Response response = ok_epoch(server, writer);
-      server.shutdown_requested.store(true);
       return response;
     }
     default:
@@ -920,7 +1044,7 @@ Response handle_client_request(Server& server, const FieldReader& reader, av::Me
 
 // ---- connection handling -------------------------------------------------
 
-void serve_agent(Server& server, std::shared_ptr<AgentLink> link) {
+void serve_agent(Server& server, std::shared_ptr<AgentLink> link, std::uint64_t session) {
   auto& runtime = *server.runtime;
   while (!server.stopping.load() && link->alive()) {
     auto frame = link->channel().receive();
@@ -933,17 +1057,11 @@ void serve_agent(Server& server, std::shared_ptr<AgentLink> link) {
       continue;
     }
     auto reader = FieldReader::create(ByteSpan{frame->payload.data(), frame->payload.size()});
-    Response response = reader.ok()
-                            ? handle_agent_request(server, reader.value(),
-                                                   static_cast<av::MessageType>(frame->header.type),
-                                                   av::RequestId::from_value(frame->header.request),
-                                                   link->id().value())
-                            : Response::failure(reader.status());
-    const Status sent =
-        link->channel().send(static_cast<std::uint16_t>(av::response_for(static_cast<av::MessageType>(frame->header.type))),
-                             av::RequestId::from_value(frame->header.request),
-                             ByteSpan{response.payload.data(), response.payload.size()},
-                             response.flags | av::kFlagResponse);
+    const auto type = static_cast<av::MessageType>(frame->header.type);
+    const av::RequestId request = av::RequestId::from_value(frame->header.request);
+    const Response response = reader.ok() ? handle_agent_request(server, *link, reader.value(), type, request, session)
+                                          : Response::failure(reader.status());
+    const Status sent = av::app::send_response(link->channel(), type, request, response);
     if (!sent.ok()) break;
   }
   link->fail_all(Status(StatusCode::ConnectionLost, "the agent connection ended"));
@@ -951,21 +1069,31 @@ void serve_agent(Server& server, std::shared_ptr<AgentLink> link) {
     std::lock_guard<std::mutex> lock(server.agents_mutex);
     server.agents.erase(link->id());
   }
-  {
-    // The agent's device allocations ended with its connection.
-    std::lock_guard<std::mutex> lock(server.handles_mutex);
-    for (auto it = server.handle_owners.begin(); it != server.handle_owners.end();) {
-      if (std::get<0>(it->first) == link->boot().value()) {
-        it = server.handle_owners.erase(it);
-      } else {
-        ++it;
-      }
-    }
-  }
+  // The agent's device allocations ended with its connection.
+  forget_handles(server, [&link](const HandleKey& key) { return std::get<0>(key) == link->boot().value(); });
   const Status status = runtime.agent_disconnected(link->id(), link->boot());
   (void)status;
   std::printf("AV_COORDINATOR AGENT_GONE agent=%s boot=%s\n", link->id().str().c_str(), link->boot().str().c_str());
   std::fflush(stdout);
+}
+
+// Connections above the ceiling that are being told so at the same time. Any
+// further one is closed without a word.
+constexpr std::uint32_t kMaxRefusals = 16;
+
+// Tells a peer that the ceiling has been reached. Its HELLO is read first:
+// closing a connection with unread bytes resets it, and the reason is lost.
+void refuse_connection(Server& server, av::Socket socket) {
+  av::FrameChannel channel(std::move(socket));
+  ChannelRegistration registration(server, channel);
+  if (const auto hello = channel.receive(); hello.ok()) {
+    const std::vector<Byte> payload =
+        av::encode_error_payload(StatusCode::LimitExceeded, "the connection ceiling has been reached");
+    const Status ignored = channel.send(static_cast<std::uint16_t>(av::MessageType::Error), av::RequestId{},
+                                        ByteSpan{payload.data(), payload.size()}, av::kFlagError);
+    (void)ignored;
+  }
+  channel.close();
 }
 
 void serve_connection(Server& server, av::Socket socket) {
@@ -1015,10 +1143,13 @@ void serve_connection(Server& server, av::Socket socket) {
   std::string name = "av-client";
   if (auto value = hello_fields->str(av::kFieldAgentName); value.has_value()) name = *value;
 
+  // Every connection has a replay window of its own. Agents and clients draw
+  // from one sequence, so no agent identity can stand for a client's window.
+  const std::uint64_t session = server.next_session.fetch_add(1);
   if (role == av::Role::Agent) {
-    auto session = server.runtime->register_agent(name, channel.peer(), 0, av::AgentId{});
-    if (!session.ok()) {
-      const std::vector<Byte> payload = av::encode_error_payload(session.status().code(), session.status().detail());
+    auto agent = server.runtime->register_agent(name, channel.peer(), session, av::AgentId{});
+    if (!agent.ok()) {
+      const std::vector<Byte> payload = av::encode_error_payload(agent.status().code(), agent.status().detail());
       const Status ignored = channel.send(static_cast<std::uint16_t>(av::MessageType::Error), av::RequestId{},
                                           ByteSpan{payload.data(), payload.size()}, av::kFlagError);
       (void)ignored;
@@ -1028,7 +1159,7 @@ void serve_connection(Server& server, av::Socket socket) {
     // The link takes the channel over; from here begin_stop reaches it
     // through the agent table.
     registration.release();
-    auto link = std::make_shared<AgentLink>(session->id, session->boot, name, std::move(channel));
+    auto link = std::make_shared<AgentLink>(agent->id, agent->boot, name, std::move(channel));
     {
       std::lock_guard<std::mutex> lock(server.agents_mutex);
       server.agents[link->id()] = link;
@@ -1038,28 +1169,31 @@ void serve_connection(Server& server, av::Socket socket) {
     FieldWriter ack;
     ack.u64(av::kFieldProtocolVersion, av::protocol_version());
     ack.u64(av::kFieldRole, static_cast<std::uint64_t>(av::Role::Agent));
-    ack.u64(av::kFieldAgentId, session->id.value());
-    ack.u64(av::kFieldBootId, session->boot.value());
+    ack.u64(av::kFieldAgentId, agent->id.value());
+    ack.u64(av::kFieldBootId, agent->boot.value());
     ack.u64(av::kFieldEpoch, server.runtime->epoch().value());
-    ack.u64(av::kFieldConnectionId, session->connection_id);
+    ack.u64(av::kFieldConnectionId, agent->connection_id);
     const std::vector<Byte> payload = ack.take();
     const Status sent = link->channel().send(static_cast<std::uint16_t>(av::MessageType::HelloAck),
                                              av::RequestId::from_value(hello->header.request),
                                              ByteSpan{payload.data(), payload.size()}, av::kFlagResponse);
     if (!sent.ok()) {
       link->fail_all(sent);
-      std::lock_guard<std::mutex> lock(server.agents_mutex);
-      server.agents.erase(link->id());
+      {
+        std::lock_guard<std::mutex> lock(server.agents_mutex);
+        server.agents.erase(link->id());
+      }
+      const Status ignored = server.runtime->agent_disconnected(link->id(), link->boot());
+      (void)ignored;
       return;
     }
-    std::printf("AV_COORDINATOR AGENT_ATTACHED agent=%s boot=%s name=%s\n", session->id.str().c_str(),
-                session->boot.str().c_str(), name.c_str());
+    std::printf("AV_COORDINATOR AGENT_ATTACHED agent=%s boot=%s name=%s\n", agent->id.str().c_str(),
+                agent->boot.str().c_str(), name.c_str());
     std::fflush(stdout);
-    serve_agent(server, link);
+    serve_agent(server, link, session);
     return;
   }
 
-  const std::uint64_t session = server.next_session.fetch_add(1);
   {
     FieldWriter ack;
     ack.u64(av::kFieldProtocolVersion, av::protocol_version());
@@ -1086,15 +1220,14 @@ void serve_connection(Server& server, av::Socket socket) {
                                                            av::RequestId::from_value(frame->header.request), session)
                                     : Response::failure(reader.status());
     const Status sent =
-        channel.send(static_cast<std::uint16_t>(av::response_for(type)),
-                     av::RequestId::from_value(frame->header.request),
-                     ByteSpan{response.payload.data(), response.payload.size()},
-                     response.flags | av::kFlagResponse);
-    if (!sent.ok()) break;
-    if (server.shutdown_requested.load()) {
+        av::app::send_response(channel, type, av::RequestId::from_value(frame->header.request), response);
+    // The connection that asked for the stop performs it after its answer is
+    // on the way, so no other one can cut that answer off.
+    if (type == av::MessageType::Shutdown && (response.flags & av::kFlagError) == 0) {
       server.begin_stop();
       break;
     }
+    if (!sent.ok()) break;
   }
   channel.close();
 }
@@ -1104,6 +1237,18 @@ void serve_connection(Server& server, av::Socket socket) {
 int main(int argc, char** argv) {
   Options options;
   if (!parse_options(argc, argv, options)) return 2;
+  if (options.help) {
+    print_usage();
+    return 0;
+  }
+
+  // The port comes first. A coordinator that cannot serve must not touch the
+  // durable state, where starting advances the epoch and ends every lease.
+  auto listener = av::Listener::bind(options.bind, options.port, 64);
+  if (!listener.ok()) {
+    std::fprintf(stderr, "av_coordinator: %s\n", listener.status().to_string().c_str());
+    return 1;
+  }
 
   av::StoreOptions store_options;
   store_options.directory = options.state_dir;
@@ -1130,29 +1275,17 @@ int main(int argc, char** argv) {
   server.options = options;
   server.runtime = runtime.take();
 
-  if (!options.transparency.empty() || !options.allow_synthetic || options.evidence_max_age_micros != 0) {
+  // Only an option that was given changes the durable policy.
+  if (!options.transparency.empty() || !options.allow_synthetic || options.evidence_max_age_micros.has_value()) {
     av::VirtualizationPolicy policy = server.runtime->policy();
-    if (!options.transparency.empty()) {
-      auto mode = av::parse_transparency(options.transparency);
-      if (!mode.has_value()) {
-        std::fprintf(stderr, "av_coordinator: unknown transparency mode '%s'\n", options.transparency.c_str());
-        return 2;
-      }
-      policy.transparency = *mode;
-    }
-    policy.synthetic_backing_allowed = options.allow_synthetic;
-    policy.evidence_max_age_micros = options.evidence_max_age_micros;
+    if (const auto mode = av::parse_transparency(options.transparency); mode.has_value()) policy.transparency = *mode;
+    if (!options.allow_synthetic) policy.synthetic_backing_allowed = false;
+    if (options.evidence_max_age_micros.has_value()) policy.evidence_max_age_micros = *options.evidence_max_age_micros;
     auto updated = server.runtime->set_policy(server.runtime->current_authority(), policy);
     if (!updated.ok()) {
       std::fprintf(stderr, "av_coordinator: %s\n", updated.status().to_string().c_str());
       return 1;
     }
-  }
-
-  auto listener = av::Listener::bind(options.bind, options.port, 64);
-  if (!listener.ok()) {
-    std::fprintf(stderr, "av_coordinator: %s\n", listener.status().to_string().c_str());
-    return 1;
   }
   server.listener = &listener.value();
   server.port = listener->port();
@@ -1166,35 +1299,65 @@ int main(int argc, char** argv) {
               server.runtime->epoch().str().c_str(), options.name.c_str(), process_id);
   std::fflush(stdout);
 
-  std::vector<std::thread> workers;
+  struct Worker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
+  std::vector<Worker> workers;
   while (!server.stopping.load()) {
     auto socket = listener->accept();
+    // Threads of ended connections are joined as the service goes on.
+    for (auto it = workers.begin(); it != workers.end();) {
+      if (!it->finished->load()) {
+        ++it;
+        continue;
+      }
+      it->thread.join();
+      it = workers.erase(it);
+    }
     if (!socket.ok()) {
       if (server.stopping.load()) break;
+      // One connection that failed, or a moment without resources, does not
+      // end the service; the pause keeps a lasting error from spinning.
       std::fprintf(stderr, "av_coordinator: accept failed: %s\n", socket.status().to_string().c_str());
-      break;
-    }
-    if (server.connections.load() >= options.max_connections) {
-      av::FrameChannel rejected(std::move(socket.value()));
-      const std::vector<Byte> payload =
-          av::encode_error_payload(StatusCode::LimitExceeded, "the connection ceiling has been reached");
-      const Status ignored = rejected.send(static_cast<std::uint16_t>(av::MessageType::Error), av::RequestId{},
-                                           ByteSpan{payload.data(), payload.size()}, av::kFlagError);
-      (void)ignored;
-      rejected.close();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
       continue;
     }
-    server.connections.fetch_add(1);
-    workers.emplace_back([&server, connection = std::move(socket.value())]() mutable {
-      serve_connection(server, std::move(connection));
-      server.connections.fetch_sub(1);
-    });
+    // Only this thread admits, so the ceiling cannot be passed in between.
+    const bool refused = server.connections.load() >= options.max_connections;
+    if (refused && server.refusals.load() >= kMaxRefusals) continue;
+    std::atomic<std::uint32_t>& slots = refused ? server.refusals : server.connections;
+    slots.fetch_add(1);
+    try {
+      auto finished = std::make_shared<std::atomic<bool>>(false);
+      workers.push_back(Worker{});
+      workers.back().finished = finished;
+      workers.back().thread = std::thread([&server, &slots, refused, finished,
+                                           connection = std::move(socket.value())]() mutable {
+        // One connection that cannot be served ends by itself, never with the
+        // coordinator.
+        try {
+          if (refused) {
+            refuse_connection(server, std::move(connection));
+          } else {
+            serve_connection(server, std::move(connection));
+          }
+        } catch (const std::exception& error) {
+          std::fprintf(stderr, "av_coordinator: a connection ended with %s\n", error.what());
+        }
+        slots.fetch_sub(1);
+        finished->store(true);
+      });
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "av_coordinator: a connection could not be served: %s\n", error.what());
+      if (!workers.empty() && !workers.back().thread.joinable()) workers.pop_back();
+      slots.fetch_sub(1);
+    }
   }
 
   listener->close();
-  server.listener = nullptr;
-  for (std::thread& worker : workers) {
-    if (worker.joinable()) worker.join();
+  for (Worker& worker : workers) {
+    if (worker.thread.joinable()) worker.thread.join();
   }
   const Status stopped = server.runtime->shutdown();
   if (!stopped.ok()) {
